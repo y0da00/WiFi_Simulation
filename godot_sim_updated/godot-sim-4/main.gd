@@ -3,9 +3,15 @@ extends Node3D
 const DATA_FOLDER = "res://server_data/"
 const BUILDING_FILE = DATA_FOLDER + "draw.json"
 const BOXES_FILE = DATA_FOLDER + "boxes.json"
+const USERS_FILE = DATA_FOLDER + "users.db"
+const KEY_FILE = DATA_FOLDER + "server.key"
+const CERT_FILE = DATA_FOLDER + "server.crt"
+const HASH_ROUNDS = 20000
 const PORT = 9080
 var server_address = "127.0.0.1"
 const FINE_STEP = 0.01              
+const SEND_INTERVAL = 50
+const SETTLE_DELAY = 200
 const TURN_SPEED = 45.0              
 const ORBIT_SPEED = 0.3             
 const ZOOM_FACTOR = 0.85             
@@ -38,6 +44,9 @@ var objects = {}                     #{size: Vector3, pos: Vector3, rot: float (
 var next_id = 1
 var selected = 0                     
 var locks = {}
+var dirty = false
+var settled = true
+var last_send = 0
 var dragging = false                 
 var grab_offset = Vector3.ZERO
 var placing = false                
@@ -65,9 +74,15 @@ var ghost_mat = StandardMaterial3D.new()
 #server
 var building_bytes = PackedByteArray()
 var building_size = 0
+var db
+var players = {}
 
 #interface
 var status = Label.new()
+var user_field = LineEdit.new()
+var pass_field = LineEdit.new()
+var login_request = PackedByteArray()
+var login_error = ""
 var scale_label = Label.new()
 var floor_box = SpinBox.new()
 var info = Label.new()
@@ -89,10 +104,12 @@ func _ready():
 	add_child(pivot)
 	pivot.add_child(cam)
 	make_ui()
-	multiplayer.connected_to_server.connect(func(): status.text = "Connected as player %d, loading the building ..." % me())
-	multiplayer.connection_failed.connect(func(): status.text = "Could not reach the server")
+	multiplayer.auth_callback = login_answer
+	multiplayer.peer_authenticating.connect(func(id): multiplayer.send_auth(id, login_request))
+	multiplayer.connected_to_server.connect(func(): status.text = "Logged in as %s, loading the building ..." % user_field.text.strip_edges())
+	multiplayer.connection_failed.connect(func(): status.text = login_error if login_error != "" else "Could not reach the server")
 	multiplayer.server_disconnected.connect(disconnected)
-	scale_label.text = "Press Join to load the building"
+	scale_label.text = "Log in to load the building"
 	update_info()
 
 
@@ -107,20 +124,99 @@ func start_server():
 	building_bytes = text.to_utf8_buffer()
 	building_size = building_bytes.size()
 	building_bytes = building_bytes.compress(FileAccess.COMPRESSION_ZSTD)
+	var error = load_building(text)
+	if error != "":
+		print(error)
+		get_tree().quit(1)
+		return
 	load_boxes()
+	error = open_users()
+	if error != "":
+		print(error)
+		get_tree().quit(1)
+		return
 	var peer = ENetMultiplayerPeer.new()
 	if peer.create_server(PORT) != OK:
 		print("Could not listen on port %d" % PORT)
 		get_tree().quit(1)
 		return
+	peer.host.dtls_server_setup(server_tls())
+	multiplayer.auth_callback = check_login
 	multiplayer.multiplayer_peer = peer
 	multiplayer.peer_connected.connect(player_joined)
 	multiplayer.peer_disconnected.connect(player_left)
 	print("Server listening on port %d" % PORT)
 
 
+func open_users():
+	DirAccess.make_dir_recursive_absolute(DATA_FOLDER)
+	db = SQLite.new()
+	db.path = USERS_FILE
+	db.verbosity_level = SQLite.QUIET
+	db.open_db()
+	db.query("CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY COLLATE NOCASE, salt TEXT NOT NULL, hash TEXT NOT NULL)")
+	db.query("PRAGMA table_info(users)")
+	if not "salt" in db.query_result.map(func(column): return column.name):
+		return "%s is in the old format without hashes: delete it and start again" % USERS_FILE
+	return ""
+
+
+func server_tls():
+	if not FileAccess.file_exists(KEY_FILE) or not FileAccess.file_exists(CERT_FILE):
+		var crypto = Crypto.new()
+		var new_key = crypto.generate_rsa(2048)
+		new_key.save(KEY_FILE)
+		crypto.generate_self_signed_certificate(new_key, "CN=godot_sim").save(CERT_FILE)
+	var key = CryptoKey.new()
+	var cert = X509Certificate.new()
+	key.load(KEY_FILE)
+	cert.load(CERT_FILE)
+	return TLSOptions.server(key, cert)
+
+
+func check_login(id, bytes):
+	var request = JSON.parse_string(bytes.get_string_from_utf8())
+	var answer = login(request)
+	multiplayer.send_auth(id, answer.to_utf8_buffer())
+	if answer == "ok":
+		players[id] = request.name
+		multiplayer.complete_auth(id)
+
+
+func login(request):
+	if not request is Dictionary or not request.get("name") is String or not request.get("password") is String:
+		return "Bad login request"
+	var name = request.name
+	var password = request.password
+	if name.length() < 3 or name.length() > 20 or password.is_empty() or password.length() > 64:
+		return "Username must be 3-20 characters and the password 1-64"
+	for player in players.values():
+		if player.to_lower() == name.to_lower():
+			return "%s is already logged in" % name
+	db.query_with_bindings("SELECT salt, hash FROM users WHERE name = ?", [name])
+	var found = db.query_result
+	if request.get("mode") == "register":
+		if not found.is_empty():
+			return "The username %s is taken" % name
+		var salt = Crypto.new().generate_random_bytes(16).hex_encode()
+		db.query_with_bindings("INSERT INTO users (name, salt, hash) VALUES (?, ?, ?)", [name, salt, hash_password(password, salt)])
+		return "ok"
+	if found.is_empty() or hash_password(password, found[0].salt) != found[0].hash:
+		return "Wrong username or password"
+	return "ok"
+
+
+func hash_password(password, salt):
+	var crypto = Crypto.new()
+	var key = password.to_utf8_buffer()
+	var result = salt.hex_decode()
+	for i in HASH_ROUNDS:
+		result = crypto.hmac_digest(HashingContext.HASH_SHA256, key, result)
+	return result.hex_encode()
+
+
 func player_joined(id):
-	print("Player %d joined, %d connected" % [id, multiplayer.get_peers().size()])
+	print("%s joined as player %d, %d connected" % [players[id], id, multiplayer.get_peers().size()])
 	load_project.rpc_id(id, building_bytes, building_size)
 	for box in objects:
 		var o = objects[box]
@@ -128,7 +224,8 @@ func player_joined(id):
 
 
 func player_left(id):
-	print("Player %d left, %d connected" % [id, multiplayer.get_peers().size()])
+	print("%s left, %d connected" % [players.get(id, "Player %d" % id), multiplayer.get_peers().size()])
+	players.erase(id)
 	for box in locks.keys():
 		if locks[box] == id:
 			set_lock.rpc(box, 0, objects[box].pos, objects[box].rot)
@@ -153,22 +250,40 @@ func save_boxes():
 	FileAccess.open(BOXES_FILE, FileAccess.WRITE).store_string(JSON.stringify(list, "\t"))
 
 
-func join():
+func join(mode):
+	get_viewport().gui_release_focus()
 	var old = multiplayer.multiplayer_peer
 	if old is ENetMultiplayerPeer and old.get_connection_status() != MultiplayerPeer.CONNECTION_DISCONNECTED:
 		if old.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED:
-			status.text = "Already connected as player %d" % multiplayer.get_unique_id()
+			status.text = "Already logged in"
 		return
+	var name = user_field.text.strip_edges()
+	if name.is_empty() or pass_field.text.is_empty():
+		status.text = "Enter a username and a password"
+		return
+	login_request = JSON.stringify({"mode": mode, "name": name, "password": pass_field.text}).to_utf8_buffer()
+	login_error = ""
 	var peer = ENetMultiplayerPeer.new()
 	if peer.create_client(server_address, PORT) != OK:
 		status.text = "Bad address"
 		return
+	peer.host.dtls_client_setup(server_address, TLSOptions.client_unsafe())
 	multiplayer.multiplayer_peer = peer
 	status.text = "Connecting ..."
 
 
+func login_answer(id, bytes):
+	var answer = bytes.get_string_from_utf8()
+	if answer == "ok":
+		multiplayer.complete_auth(id)
+	else:
+		login_error = answer
+		status.text = answer
+		multiplayer.multiplayer_peer.close.call_deferred()
+
+
 func disconnected():
-	status.text = "Server disconnected"
+	status.text = login_error if login_error != "" else "Server disconnected"
 	unload()
 
 
@@ -185,10 +300,10 @@ func unload():
 	obstacles.clear()
 	levels = [0.0]
 	data = {}
-	scale_label.text = "Press Join to load the building"
+	scale_label.text = "Log in to load the building"
 
 
-@rpc("authority", "call_remote", "reliable")
+@rpc("authority", "call_remote", "reliable", 1)
 func load_project(bytes, size):
 	unload()
 	var error = load_building(bytes.decompress(size, FileAccess.COMPRESSION_ZSTD).get_string_from_utf8())
@@ -201,7 +316,7 @@ func load_project(bytes, size):
 	show_floors(levels.size())
 	scale_label.text = scale_text()
 	place_camera()
-	status.text = "Connected as player %d" % me()
+	status.text = "Logged in as %s" % user_field.text.strip_edges()
 
 
 func me():
@@ -212,45 +327,78 @@ func held_by_other(id):
 	return locks.get(id, 0) not in [0, me()]
 
 
-func send(id):
-	request_move.rpc_id(1, id, objects[id].pos, objects[id].rot)
+func valid(size, pos, rot):
+	return size.clamp(Vector3.ONE * 0.05, Vector3.ONE * 20) == size and pos.is_finite() and is_finite(rot) and fits(size, pos, rot)
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_add(size, pos, rot):
+func holds(id):
+	return objects.has(id) and locks.get(id, 0) == multiplayer.get_remote_sender_id()
+
+
+func sync_box():
+	if not objects.has(selected):
+		return
+	var o = objects[selected]
+	var now = Time.get_ticks_msec()
+	if dirty and now - last_send >= SEND_INTERVAL:
+		request_move.rpc_id(1, selected, o.pos, o.rot)
+		last_send = now
+		dirty = false
+		settled = false
+	elif not dirty and not settled and now - last_send >= SETTLE_DELAY:
+		request_settle.rpc_id(1, selected, o.pos, o.rot)
+		settled = true
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func request_add(size: Vector3, pos: Vector3, rot: float):
+	if not valid(size, pos, rot):
+		return
 	add_object.rpc(next_id, size, pos, rot, multiplayer.get_remote_sender_id())
 	next_id += 1
 	save_boxes()
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_lock(id):
+@rpc("any_peer", "call_remote", "reliable", 1)
+func request_lock(id: int):
 	if objects.has(id):
 		var holder = locks.get(id, 0)
 		set_lock.rpc(id, multiplayer.get_remote_sender_id() if holder == 0 else holder, objects[id].pos, objects[id].rot)
 
 
-@rpc("any_peer", "call_local", "reliable")
-func release(id):
-	if objects.has(id) and locks.get(id, 0) == multiplayer.get_remote_sender_id():
+@rpc("any_peer", "call_remote", "reliable", 1)
+func release(id: int, pos: Vector3, rot: float):
+	if holds(id):
+		if valid(objects[id].size, pos, rot):
+			place(id, pos, rot)
 		set_lock.rpc(id, 0, objects[id].pos, objects[id].rot)
 		save_boxes()
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_move(id, pos, rot):
-	if locks.get(id, 0) == multiplayer.get_remote_sender_id():
+@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+func request_move(id: int, pos: Vector3, rot: float):
+	if holds(id) and valid(objects[id].size, pos, rot):
+		set_box_fast.rpc(id, pos, rot)
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func request_settle(id: int, pos: Vector3, rot: float):
+	if not holds(id):
+		return
+	if valid(objects[id].size, pos, rot):
 		set_box.rpc(id, pos, rot)
+	else:
+		fix_box.rpc_id(multiplayer.get_remote_sender_id(), id, objects[id].pos, objects[id].rot)
 
 
-@rpc("any_peer", "call_local", "reliable")
-func request_remove(id):
-	if locks.get(id, 0) == multiplayer.get_remote_sender_id():
+@rpc("any_peer", "call_remote", "reliable", 1)
+func request_remove(id: int):
+	if holds(id):
 		remove_object.rpc(id)
 		save_boxes()
 
 
-@rpc("authority", "call_local", "reliable")
+@rpc("authority", "call_local", "reliable", 1)
 func add_object(id, size, pos, rot, holder):
 	add_box(id, size, pos, rot)
 	if holder != 0:
@@ -260,7 +408,7 @@ func add_object(id, size, pos, rot, holder):
 		select(id)
 
 
-@rpc("authority", "call_local", "reliable")
+@rpc("authority", "call_local", "reliable", 1)
 func set_lock(id, holder, pos, rot):
 	if not objects.has(id):
 		return
@@ -272,18 +420,33 @@ func set_lock(id, holder, pos, rot):
 		place(id, pos, rot)
 	if held_by_other(id) and selected == id:
 		selected = 0
+		dirty = false
+		settled = true
 		dragging = false
 		update_info("Box %d is already taken by player %d" % [id, holder])
 	color_box(id)
 
 
-@rpc("authority", "call_local", "reliable")
+@rpc("authority", "call_local", "reliable", 1)
 func set_box(id, pos, rot):
 	if objects.has(id) and locks.get(id, 0) != me():
 		place(id, pos, rot)
 
 
-@rpc("authority", "call_local", "reliable")
+@rpc("authority", "call_local", "unreliable_ordered", 1)
+func set_box_fast(id, pos, rot):
+	if objects.has(id) and locks.get(id, 0) != me():
+		place(id, pos, rot)
+
+
+@rpc("authority", "call_remote", "reliable", 1)
+func fix_box(id, pos, rot):
+	if objects.has(id):
+		place(id, pos, rot)
+		update_info("Box %d was moved back: the server says it does not fit there" % id)
+
+
+@rpc("authority", "call_local", "reliable", 1)
 func remove_object(id):
 	if objects.has(id):
 		remove_box(id)
@@ -533,7 +696,7 @@ func move_box(id, pos):
 	objects[id].pos = pos
 	objects[id].node.position = pos
 	show_box(id)
-	send(id)
+	dirty = true
 	update_info()
 
 
@@ -552,7 +715,9 @@ func select(id):
 	var old = selected
 	selected = id
 	if objects.has(old):
-		release.rpc_id(1, old)
+		release.rpc_id(1, old, objects[old].pos, objects[old].rot)
+		dirty = false
+		settled = true
 		color_box(old)
 	if objects.has(id):
 		request_lock.rpc_id(1, id)
@@ -620,7 +785,7 @@ func turn(delta):
 		if fits(o.size, o.pos, o.rot + step):
 			o.rot += step
 			o.node.rotation.y = o.rot
-			send(selected)
+			dirty = true
 			update_info()
 		else:
 			update_info("Box %d cannot turn further here: it would hit something" % selected)
@@ -666,7 +831,7 @@ func drag_to(mouse):
 func add_box_pressed():
 	get_viewport().gui_release_focus()
 	if data.is_empty():
-		update_info("Join a server first")
+		update_info("Log in first")
 		return
 	for box in size_boxes:
 		box.apply()
@@ -751,11 +916,20 @@ func make_ui():
 
 	var net_row = HBoxContainer.new()
 	rows.add_child(net_row)
-	var join_button = Button.new()
-	join_button.text = "Join"
-	join_button.focus_mode = Control.FOCUS_NONE
-	join_button.pressed.connect(join)
-	net_row.add_child(join_button)
+	user_field.placeholder_text = "Username"
+	user_field.custom_minimum_size.x = 140
+	net_row.add_child(user_field)
+	pass_field.placeholder_text = "Password"
+	pass_field.secret = true
+	pass_field.custom_minimum_size.x = 140
+	pass_field.text_submitted.connect(func(_text): join("login"))
+	net_row.add_child(pass_field)
+	for mode in ["login", "register"]:
+		var button = Button.new()
+		button.text = mode.capitalize()
+		button.focus_mode = Control.FOCUS_NONE
+		button.pressed.connect(join.bind(mode))
+		net_row.add_child(button)
 	status.text = "Not connected"
 	net_row.add_child(status)
 
@@ -865,6 +1039,7 @@ func handle_placing(event):
 
 
 func _process(delta):
+	sync_box()
 	if get_viewport().gui_get_focus_owner() != null:     # typing in a field
 		return
 	if Input.is_physical_key_pressed(KEY_R):

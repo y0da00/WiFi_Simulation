@@ -1,4 +1,5 @@
 *.zip
+.godot/
 .import/
 .mono/
 Swiss_Buildings_Data/
@@ -7,3 +8,5 @@ __pycache__/
 .grokbot_tmp/
 .vscode/
 ml/runs/
+server_data/*
+!server_data/draw.json
