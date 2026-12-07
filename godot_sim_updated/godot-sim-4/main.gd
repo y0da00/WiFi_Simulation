@@ -1,12 +1,12 @@
 extends Node3D
 
 const DATA_FOLDER = "res://server_data/"
-const BUILDING_FILE = DATA_FOLDER + "draw.json"
 const BOXES_FILE = DATA_FOLDER + "boxes.json"
 const USERS_FILE = DATA_FOLDER + "users.db"
+const PROJECTS_FILE = DATA_FOLDER + "projects.db"
+const MAIN_PROJECT = 1
 const KEY_FILE = DATA_FOLDER + "server.key"
 const CERT_FILE = DATA_FOLDER + "server.crt"
-const HASH_ROUNDS = 20000
 const PORT = 9080
 var server_address = "127.0.0.1"
 const FINE_STEP = 0.01              
@@ -75,11 +75,18 @@ var ghost_mat = StandardMaterial3D.new()
 var building_bytes = PackedByteArray()
 var building_size = 0
 var db
+var projects_db
 var players = {}
 
 #interface
 var status = Label.new()
 var user_field = LineEdit.new()
+var menu = Control.new()
+var login_box = VBoxContainer.new()
+var projects_box = VBoxContainer.new()
+var project_list = VBoxContainer.new()
+var main_ui = VBoxContainer.new()
+var user_label = Label.new()
 var pass_field = LineEdit.new()
 var login_request = PackedByteArray()
 var login_error = ""
@@ -106,7 +113,7 @@ func _ready():
 	make_ui()
 	multiplayer.auth_callback = login_answer
 	multiplayer.peer_authenticating.connect(func(id): multiplayer.send_auth(id, login_request))
-	multiplayer.connected_to_server.connect(func(): status.text = "Logged in as %s, loading the building ..." % user_field.text.strip_edges())
+	multiplayer.connected_to_server.connect(func(): status.text = "Logged in as %s" % user_field.text.strip_edges())
 	multiplayer.connection_failed.connect(func(): status.text = login_error if login_error != "" else "Could not reach the server")
 	multiplayer.server_disconnected.connect(disconnected)
 	scale_label.text = "Log in to load the building"
@@ -116,25 +123,16 @@ func _ready():
 func start_server():
 	set_process(false)
 	Engine.max_fps = 60
-	var text = FileAccess.get_file_as_string(BUILDING_FILE)
-	if text == "":
-		print("Cannot open %s" % BUILDING_FILE)
-		get_tree().quit(1)
-		return
-	building_bytes = text.to_utf8_buffer()
-	building_size = building_bytes.size()
-	building_bytes = building_bytes.compress(FileAccess.COMPRESSION_ZSTD)
-	var error = load_building(text)
+	var error = open_users()
+	if error == "":
+		error = open_projects()
+	if error == "":
+		error = load_main_building()
 	if error != "":
 		print(error)
 		get_tree().quit(1)
 		return
 	load_boxes()
-	error = open_users()
-	if error != "":
-		print(error)
-		get_tree().quit(1)
-		return
 	var peer = ENetMultiplayerPeer.new()
 	if peer.create_server(PORT) != OK:
 		print("Could not listen on port %d" % PORT)
@@ -161,6 +159,36 @@ func open_users():
 	return ""
 
 
+func open_projects():
+	projects_db = SQLite.new()
+	projects_db.path = PROJECTS_FILE
+	projects_db.verbosity_level = SQLite.QUIET
+	projects_db.open_db()
+	projects_db.query("CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, building TEXT NOT NULL)")
+	projects_db.query("CREATE TABLE IF NOT EXISTS members (project INTEGER NOT NULL, user TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (project, user))")
+	projects_db.query_with_bindings("SELECT id FROM projects WHERE id = ?", [MAIN_PROJECT])
+	if projects_db.query_result.is_empty():
+		projects_db.query_with_bindings("INSERT INTO projects (id, name, building) VALUES (?, ?, ?)", [MAIN_PROJECT, "Main project", "draw.json"])
+	return ""
+
+
+func load_main_building():
+	projects_db.query_with_bindings("SELECT building FROM projects WHERE id = ?", [MAIN_PROJECT])
+	var path = DATA_FOLDER + projects_db.query_result[0].building
+	var text = FileAccess.get_file_as_string(path)
+	if text == "":
+		return "Cannot open %s" % path
+	building_bytes = text.to_utf8_buffer()
+	building_size = building_bytes.size()
+	building_bytes = building_bytes.compress(FileAccess.COMPRESSION_ZSTD)
+	return load_building(text)
+
+
+func is_member(project, name):
+	projects_db.query_with_bindings("SELECT user FROM members WHERE project = ? AND user = ?", [project, name])
+	return not projects_db.query_result.is_empty()
+
+
 func server_tls():
 	if not FileAccess.file_exists(KEY_FILE) or not FileAccess.file_exists(CERT_FILE):
 		var crypto = Crypto.new()
@@ -179,7 +207,9 @@ func check_login(id, bytes):
 	var answer = login(request)
 	multiplayer.send_auth(id, answer.to_utf8_buffer())
 	if answer == "ok":
-		players[id] = request.name
+		db.query_with_bindings("SELECT name FROM users WHERE name = ?", [request.name])
+		players[id] = db.query_result[0].name
+		projects_db.query_with_bindings("INSERT OR IGNORE INTO members (project, user) VALUES (?, ?)", [MAIN_PROJECT, players[id]])
 		multiplayer.complete_auth(id)
 
 
@@ -207,20 +237,40 @@ func login(request):
 
 
 func hash_password(password, salt):
-	var crypto = Crypto.new()
-	var key = password.to_utf8_buffer()
-	var result = salt.hex_decode()
-	for i in HASH_ROUNDS:
-		result = crypto.hmac_digest(HashingContext.HASH_SHA256, key, result)
-	return result.hex_encode()
+	return Crypto.new().hmac_digest(HashingContext.HASH_SHA256, password.to_utf8_buffer(), salt.hex_decode()).hex_encode()
 
 
 func player_joined(id):
 	print("%s joined as player %d, %d connected" % [players[id], id, multiplayer.get_peers().size()])
+	projects_db.query_with_bindings("SELECT projects.id, projects.name FROM projects JOIN members ON members.project = projects.id WHERE members.user = ?", [players[id]])
+	show_projects.rpc_id(id, projects_db.query_result)
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func open_project(project: int):
+	var id = multiplayer.get_remote_sender_id()
+	if project != MAIN_PROJECT or not is_member(project, players[id]):
+		return
+	print("%s opened project %d" % [players[id], project])
 	load_project.rpc_id(id, building_bytes, building_size)
 	for box in objects:
 		var o = objects[box]
 		add_object.rpc_id(id, box, o.size, o.pos, o.rot, locks.get(box, 0))
+
+
+@rpc("authority", "call_remote", "reliable", 1)
+func show_projects(list):
+	for child in project_list.get_children():
+		child.queue_free()
+	for project in list:
+		var button = Button.new()
+		button.text = project.name
+		button.focus_mode = Control.FOCUS_NONE
+		button.pressed.connect(func():
+			status.text = "Loading %s ..." % project.name
+			open_project.rpc_id(1, project.id))
+		project_list.add_child(button)
+	show_screen("projects")
 
 
 func player_left(id):
@@ -285,6 +335,16 @@ func login_answer(id, bytes):
 func disconnected():
 	status.text = login_error if login_error != "" else "Server disconnected"
 	unload()
+	show_screen("login")
+
+
+func show_screen(screen):
+	menu.visible = screen != "main"
+	login_box.visible = screen == "login"
+	projects_box.visible = screen == "projects"
+	main_ui.visible = screen == "main"
+	if screen == "login":
+		user_field.grab_focus()
 
 
 func unload():
@@ -316,7 +376,8 @@ func load_project(bytes, size):
 	show_floors(levels.size())
 	scale_label.text = scale_text()
 	place_camera()
-	status.text = "Logged in as %s" % user_field.text.strip_edges()
+	user_label.text = "Logged in as %s" % user_field.text.strip_edges()
+	show_screen("main")
 
 
 func me():
@@ -400,6 +461,8 @@ func request_remove(id: int):
 
 @rpc("authority", "call_local", "reliable", 1)
 func add_object(id, size, pos, rot, holder):
+	if data.is_empty() and not multiplayer.is_server():
+		return
 	add_box(id, size, pos, rot)
 	if holder != 0:
 		locks[id] = holder
@@ -910,29 +973,10 @@ func move_camera(delta):
 func make_ui():
 	var ui = CanvasLayer.new()
 	add_child(ui)
-	var rows = VBoxContainer.new()
+	var rows = main_ui
 	rows.position = Vector2(10, 10)
 	ui.add_child(rows)
-
-	var net_row = HBoxContainer.new()
-	rows.add_child(net_row)
-	user_field.placeholder_text = "Username"
-	user_field.custom_minimum_size.x = 140
-	net_row.add_child(user_field)
-	pass_field.placeholder_text = "Password"
-	pass_field.secret = true
-	pass_field.custom_minimum_size.x = 140
-	pass_field.text_submitted.connect(func(_text): join("login"))
-	net_row.add_child(pass_field)
-	for mode in ["login", "register"]:
-		var button = Button.new()
-		button.text = mode.capitalize()
-		button.focus_mode = Control.FOCUS_NONE
-		button.pressed.connect(join.bind(mode))
-		net_row.add_child(button)
-	status.text = "Not connected"
-	net_row.add_child(status)
-
+	rows.add_child(user_label)
 	rows.add_child(scale_label)
 
 	var floor_row = HBoxContainer.new()
@@ -968,6 +1012,49 @@ func make_ui():
 	add_row.add_child(add_button)
 
 	rows.add_child(info)
+
+	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
+	ui.add_child(menu)
+	var background = ColorRect.new()
+	background.color = Color(0.13, 0.15, 0.19)
+	background.set_anchors_preset(Control.PRESET_FULL_RECT)
+	menu.add_child(background)
+	var center = CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	menu.add_child(center)
+	var column = VBoxContainer.new()
+	column.custom_minimum_size.x = 260
+	center.add_child(column)
+
+	column.add_child(login_box)
+	user_field.placeholder_text = "Username"
+	user_field.text_submitted.connect(func(_text): pass_field.grab_focus())
+	login_box.add_child(user_field)
+	pass_field.placeholder_text = "Password"
+	pass_field.secret = true
+	pass_field.text_submitted.connect(func(_text): join("login"))
+	login_box.add_child(pass_field)
+	var buttons = HBoxContainer.new()
+	login_box.add_child(buttons)
+	for mode in ["login", "register"]:
+		var button = Button.new()
+		button.text = mode.capitalize()
+		button.focus_mode = Control.FOCUS_NONE
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.pressed.connect(join.bind(mode))
+		buttons.add_child(button)
+
+	column.add_child(projects_box)
+	projects_box.add_child(project_list)
+	var add_project = Button.new()
+	add_project.text = "Add project"
+	add_project.focus_mode = Control.FOCUS_NONE
+	add_project.pressed.connect(func(): status.text = "Adding projects is not available yet")
+	projects_box.add_child(add_project)
+
+	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	column.add_child(status)
+	show_screen("login")
 
 #input
 func _unhandled_input(event):
