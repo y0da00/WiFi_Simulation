@@ -113,24 +113,11 @@ func _ready():
 func start_server():
 	set_process(false)
 	Engine.max_fps = 60
-<<<<<<< HEAD
 	var error = open_users()
 	if error == "":
 		error = open_projects()
 	if error == "":
 		error = load_main_building()
-=======
-	var path = BuildingLoader.building_path()
-	var text = BuildingLoader.read_text(path)
-	if text == "":
-		print("Cannot open %s" % path)
-		get_tree().quit(1)
-		return
-	building_bytes = text.to_utf8_buffer()
-	building_size = building_bytes.size()
-	building_bytes = building_bytes.compress(FileAccess.COMPRESSION_ZSTD)
-	var error = load_building(text)
->>>>>>> 45bbd9c16d5d88b5b44210df523f33737a38fe67
 	if error != "":
 		print(error)
 		get_tree().quit(1)
@@ -178,7 +165,7 @@ func open_projects():
 func load_main_building():
 	projects_db.query_with_bindings("SELECT building FROM projects WHERE id = ?", [MAIN_PROJECT])
 	var path = DATA_FOLDER + projects_db.query_result[0].building
-	var text = FileAccess.get_file_as_string(path)
+	var text = BuildingLoader.read_text(path)
 	if text == "":
 		return "Cannot open %s" % path
 	building_bytes = text.to_utf8_buffer()
@@ -937,7 +924,6 @@ func make_ui():
 
 	rows.add_child(info)
 
-<<<<<<< HEAD
 	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
 	ui.add_child(menu)
 	var background = ColorRect.new()
@@ -981,9 +967,6 @@ func make_ui():
 	column.add_child(status)
 	show_screen("login")
 
-#input
-=======
->>>>>>> 45bbd9c16d5d88b5b44210df523f33737a38fe67
 func _unhandled_input(event):
 	if event is InputEventMouse:
 		last_mouse = event.position
