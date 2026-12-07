@@ -9,57 +9,49 @@ const KEY_FILE = DATA_FOLDER + "server.key"
 const CERT_FILE = DATA_FOLDER + "server.crt"
 const PORT = 9080
 var server_address = "127.0.0.1"
-const FINE_STEP = 0.01              
+const FINE_STEP = 0.01
 const SEND_INTERVAL = 50
 const SETTLE_DELAY = 200
-const TURN_SPEED = 45.0              
-const ORBIT_SPEED = 0.3             
-const ZOOM_FACTOR = 0.85             
-const ZOOM_MIN = 1.5                 
+const TURN_SPEED = 45.0
+const ORBIT_SPEED = 0.3
+const ZOOM_FACTOR = 0.85
+const ZOOM_MIN = 1.5
 const ZOOM_MAX = 300.0
-const PITCH_MIN = -89.0             
-const PITCH_MAX = -5.0               
+const PITCH_MIN = -89.0
+const PITCH_MAX = -5.0
 
-const COLORS = {
-	"walls": Color(0.9, 0.9, 0.9), "railings": Color(0.3, 0.3, 0.3),
-	"stairs_elevators": Color(0.6, 0.6, 0.65), "floors": Color(0.55, 0.5, 0.45),
-	"ceilings": Color(0.8, 0.8, 0.75), "doors": Color(0.45, 0.28, 0.12), "windows": Color(0.2, 0.5, 1.0)}
+const BuildingLoader = preload("res://building_loader.gd")
+const AGENT_VIEWER_SCENE = "res://rl/rl_building.tscn"
 const BOX_COLOR = Color(0.2, 0.7, 0.3)
 const BOX_SELECTED = Color(1.0, 0.8, 0.1)
 const BOX_LOCKED = Color(0.8, 0.3, 0.3)
-const GHOST_OK = Color(0.2, 0.8, 0.3, 0.35) 
-const GHOST_BAD = Color(0.9, 0.2, 0.2, 0.35) 
+const GHOST_OK = Color(0.2, 0.8, 0.3, 0.35)
+const GHOST_BAD = Color(0.9, 0.2, 0.2, 0.35)
 
 
-enum {SOLID, SLAB, DOOR}
-const BLOCKING = {"walls": SOLID, "railings": SOLID, "windows": SOLID, "stairs_elevators": SOLID, "floors": SLAB, "ceilings": SLAB, "doors": DOOR}
+var loader = null
+var data = {}
+var obstacles = []
+var levels = [0.0]
 
-#building
-var data = {}                     
-var obstacles = []                   #{type, kind, poly, holes, rect, y0, y1}
-var levels = [0.0]                  
-
-#boxes
-var objects = {}                     #{size: Vector3, pos: Vector3, rot: float (radians, around Y), node, mat}
+var objects = {}
 var next_id = 1
-var selected = 0                     
+var selected = 0
 var locks = {}
 var dirty = false
 var settled = true
 var last_send = 0
-var dragging = false                 
+var dragging = false
 var grab_offset = Vector3.ZERO
-var placing = false                
-var ghost_rot = 0.0                  
-var last_mouse = Vector2.ZERO       
+var placing = false
+var ghost_rot = 0.0
+var last_mouse = Vector2.ZERO
 
-#camera
-var pivot = Node3D.new()             
+var pivot = Node3D.new()
 var cam = Camera3D.new()
-var orbiting = false                 
-var panning = false                 
+var orbiting = false
+var panning = false
 
-#scene
 var building = Node3D.new()
 var level_nodes = []
 var ceilings = []
@@ -68,17 +60,15 @@ var shown_floors = 1
 var ceilings_on = true
 var floors_on = true
 var boxes = Node3D.new()
-var ghost = MeshInstance3D.new()     
+var ghost = MeshInstance3D.new()
 var ghost_mat = StandardMaterial3D.new()
 
-#server
 var building_bytes = PackedByteArray()
 var building_size = 0
 var db
 var projects_db
 var players = {}
 
-#interface
 var status = Label.new()
 var user_field = LineEdit.new()
 var menu = Control.new()
@@ -93,7 +83,7 @@ var login_error = ""
 var scale_label = Label.new()
 var floor_box = SpinBox.new()
 var info = Label.new()
-var size_boxes = []                 
+var size_boxes = []
 
 
 func _ready():
@@ -123,11 +113,24 @@ func _ready():
 func start_server():
 	set_process(false)
 	Engine.max_fps = 60
+<<<<<<< HEAD
 	var error = open_users()
 	if error == "":
 		error = open_projects()
 	if error == "":
 		error = load_main_building()
+=======
+	var path = BuildingLoader.building_path()
+	var text = BuildingLoader.read_text(path)
+	if text == "":
+		print("Cannot open %s" % path)
+		get_tree().quit(1)
+		return
+	building_bytes = text.to_utf8_buffer()
+	building_size = building_bytes.size()
+	building_bytes = building_bytes.compress(FileAccess.COMPRESSION_ZSTD)
+	var error = load_building(text)
+>>>>>>> 45bbd9c16d5d88b5b44210df523f33737a38fe67
 	if error != "":
 		print(error)
 		get_tree().quit(1)
@@ -357,9 +360,10 @@ func unload():
 	level_nodes.clear()
 	ceilings.clear()
 	floors.clear()
-	obstacles.clear()
+	obstacles = []
 	levels = [0.0]
 	data = {}
+	loader = null
 	scale_label.text = "Log in to load the building"
 
 
@@ -533,56 +537,16 @@ func add_lights():
 	add_child(world_env)
 
 
-
-
-func load_building(text):                # will return an error if something went wrong
-	var parsed = JSON.parse_string(text)
-	if parsed == null:
+func load_building(text):
+	var model = BuildingLoader.new()
+	var error = model.parse(text)
+	if error != "":
 		return "The server sent a broken building file"
-	data = parsed
-	for apt in data.apartments:
-		for kind in BLOCKING:
-			for piece in apt.get(kind, []):
-				add_obstacle(kind, piece)
-	find_levels()
+	loader = model
+	data = model.data
+	obstacles = model.obstacles
+	levels = model.levels
 	return ""
-
-
-func plan(points):
-	var pts = PackedVector2Array()
-	for p in points:
-		pts.append(Vector2(p[0], p[1]))
-	return pts
-
-
-func add_obstacle(kind, piece):
-	var poly = plan(piece[0])
-	if poly.size() < 3:
-		return
-	var rect = Rect2(poly[0], Vector2.ZERO)
-	for p in poly:
-		rect = rect.expand(p)
-	var holes = []
-	for hole in piece[3]:
-		holes.append(plan(hole))
-	obstacles.append({"type": BLOCKING[kind], "kind": kind, "poly": poly, "holes": holes, "rect": rect,
-		"y0": piece[1], "y1": piece[1] + piece[2]})
-
-
-
-func find_levels():
-	var heights = []
-	for o in obstacles:
-		if o.kind == "floors":
-			heights.append(o.y1)
-	heights.sort()
-	levels = []
-	for h in heights:
-		if levels.is_empty() or h > levels[-1] + 1.5:
-			levels.append(h)
-	if levels.is_empty():
-		levels = [0.0]
-
 
 
 func scale_text():
@@ -604,47 +568,11 @@ func scale_text():
 	return "Scale: " + ", ".join(parts)
 
 
-func make_piece(piece):
-	var shape = prism(piece[0], piece[1], piece[2])
-	if piece[3].is_empty():
-		return shape
-	var combiner = CSGCombiner3D.new()          # piece with holes, cuts them out
-	combiner.add_child(shape)
-	for hole in piece[3]:
-		var cut = prism(hole, piece[1] - 0.02, piece[2] + 0.04)
-		cut.operation = CSGShape3D.OPERATION_SUBTRACTION
-		combiner.add_child(cut)
-	return combiner
-
-
-func prism(points, elevation, height): #draws everything
-	var c = CSGPolygon3D.new()
-	c.polygon = plan(points)
-	c.depth = height
-	c.rotation_degrees.x = 90      
-	c.position.y = elevation
-	return c
-
-
 func build_building():
-	for i in levels.size():
-		var level = Node3D.new()
-		level_nodes.append(level)
-		floors.append(Node3D.new())
-		ceilings.append(Node3D.new())
-		level.add_child(floors[i])
-		level.add_child(ceilings[i])
-		building.add_child(level)
-	for kind in COLORS:
-		var mat = StandardMaterial3D.new()
-		mat.albedo_color = COLORS[kind]
-		for apt in data.apartments:
-			for piece in apt.get(kind, []):
-				var node = make_piece(piece)
-				node.material_override = mat
-				var i = level_of(piece[1] + piece[2]) if kind == "floors" else level_of(piece[1] + piece[2] / 2)
-				var parent = ceilings[i] if kind == "ceilings" else floors[i] if kind == "floors" else level_nodes[i]
-				parent.add_child(node)
+	var nodes = loader.build_visuals(building)
+	level_nodes = nodes.levels
+	floors = nodes.floors
+	ceilings = nodes.ceilings
 
 
 func show_floors(value):
@@ -666,12 +594,11 @@ func show_box(id):
 	o.node.visible = level_of(o.pos.y - o.size.y / 2) < shown_floors
 
 
-
-func box_y(size, level):                 # y of the box centre when it stands on that floor
+func box_y(size, level):
 	return levels[level] + size.y / 2
 
 
-func level_of(bottom):                   # the floor at or just below height bottom
+func level_of(bottom):
 	var level = 0
 	for i in levels.size():
 		if levels[i] <= bottom + 0.01:
@@ -679,11 +606,11 @@ func level_of(bottom):                   # the floor at or just below height bot
 	return level
 
 
-func blocks_height(o, y0, y1):           
-	if o.type == DOOR:                   
+func blocks_height(o, y0, y1):
+	if o.type == BuildingLoader.DOOR:
 		return y1 > o.y1 + 0.02 and y0 < o.y1
-	if o.type == SLAB:                   # a floor or ceiling only blocks a box poking up into it
-		return o.y0 > y0 + 0.3 and o.y0 < y1 - 0.02      
+	if o.type == BuildingLoader.SLAB:
+		return o.y0 > y0 + 0.3 and o.y0 < y1 - 0.02
 	return y1 - 0.02 > o.y0 and y0 + 0.02 < o.y1
 
 
@@ -696,7 +623,7 @@ func polygon_area(poly):
 
 func overlaps(box_poly, o):
 	var parts = Geometry2D.intersect_polygons(box_poly, o.poly)
-	for hole in o.holes:                 # inside a hole of the piece 
+	for hole in o.holes:
 		var left = []
 		for part in parts:
 			left.append_array(Geometry2D.clip_polygons(part, hole))
@@ -707,20 +634,19 @@ func overlaps(box_poly, o):
 	return false
 
 
-
 func footprint(size, pos, rot):
-	var half = Vector2(size.x, size.z) / 2 - Vector2(0.01, 0.01)   # may touch a wall
+	var half = Vector2(size.x, size.z) / 2 - Vector2(0.01, 0.01)
 	var c = Vector2(pos.x, pos.z)
 	var poly = PackedVector2Array()
 	for corner in [Vector2(-half.x, -half.y), Vector2(half.x, -half.y), half, Vector2(-half.x, half.y)]:
-		poly.append(c + corner.rotated(-rot))  
+		poly.append(c + corner.rotated(-rot))
 	return poly
 
 
 func fits(size, pos, rot):
 	var y0 = pos.y - size.y / 2
 	var y1 = pos.y + size.y / 2
-	if y0 < levels[0] - 0.01:            
+	if y0 < levels[0] - 0.01:
 		return false
 	var box_poly = footprint(size, pos, rot)
 	var rect = Rect2(box_poly[0], Vector2.ZERO)
@@ -730,7 +656,6 @@ func fits(size, pos, rot):
 		if o.rect.intersects(rect) and blocks_height(o, y0, y1) and overlaps(box_poly, o):
 			return false
 	return true
-
 
 
 func add_box(id, size, pos, rot):
@@ -808,7 +733,6 @@ func update_info(message = ""):
 			posmod(roundi(rad_to_deg(o.rot)), 360)]
 
 
-#moves box along all levels
 func change_floor(dir):
 	var o = objects[selected]
 	var level = level_of(o.pos.y - o.size.y / 2) + dir
@@ -821,7 +745,6 @@ func change_floor(dir):
 		update_info("Box %d does not fit on floor %d at this spot: drag it somewhere else first" % [selected, level + 1])
 
 
-#small 1cm step limited to the current level
 func nudge(dir):
 	var o = objects[selected]
 	var bottom = o.pos.y - o.size.y / 2
@@ -836,7 +759,6 @@ func nudge(dir):
 		update_info("Box %d cannot go %s here: something is in the way" % [selected, "higher" if dir > 0 else "lower"])
 
 
-# box rotation (TODO: rot in both directions)
 func turn(delta):
 	var step = deg_to_rad(TURN_SPEED) * delta * (-1.0 if Input.is_key_pressed(KEY_SHIFT) else 1.0)
 	if placing:
@@ -854,9 +776,7 @@ func turn(delta):
 			update_info("Box %d cannot turn further here: it would hit something" % selected)
 
 
-
-#box selection with mouse
-func box_under_mouse(mouse):            
+func box_under_mouse(mouse):
 	var from = cam.project_ray_origin(mouse)
 	var dir = cam.project_ray_normal(mouse)
 	var best = 0
@@ -872,12 +792,10 @@ func box_under_mouse(mouse):
 			best_dist = local_from.distance_to(hit)
 	return best
 
-#where the mouse ray crosses the horizontal plane at height y
-func mouse_on_plane(mouse, y):           
+func mouse_on_plane(mouse, y):
 	return Plane(Vector3.UP, y).intersects_ray(cam.project_ray_origin(mouse), cam.project_ray_normal(mouse))
 
 
-#drag the object, when hitting and obstacle it moves only when the mouse is free again
 func drag_to(mouse):
 	var o = objects[selected]
 	var here = o.pos
@@ -899,7 +817,7 @@ func add_box_pressed():
 	for box in size_boxes:
 		box.apply()
 	ghost.mesh.size = Vector3(size_boxes[0].value, size_boxes[1].value, size_boxes[2].value)
-	ghost.rotation.y = ghost_rot        
+	ghost.rotation.y = ghost_rot
 	placing = true
 	update_info()
 
@@ -909,8 +827,7 @@ func stop_placing():
 	ghost.visible = false
 	update_info()
 
-#on the highest shown floor, under the mouse
-func placing_position(mouse):     
+func placing_position(mouse):
 	var top = levels[shown_floors - 1]
 	var p = mouse_on_plane(mouse, top)
 	return null if p == null else Vector3(p.x, top + ghost.mesh.size.y / 2, p.z)
@@ -927,7 +844,7 @@ func move_ghost(mouse):
 func place_box(mouse):
 	var pos = placing_position(mouse)
 	if pos == null or not fits(ghost.mesh.size, pos, ghost_rot):
-		return                           
+		return
 	stop_placing()
 	request_add.rpc_id(1, ghost.mesh.size, pos, ghost_rot)
 
@@ -1011,8 +928,16 @@ func make_ui():
 	add_button.pressed.connect(add_box_pressed)
 	add_row.add_child(add_button)
 
+	var agent_button = Button.new()
+	agent_button.text = "Evacuation agent viewer"
+	agent_button.focus_mode = Control.FOCUS_NONE
+	agent_button.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	agent_button.pressed.connect(open_agent_viewer)
+	rows.add_child(agent_button)
+
 	rows.add_child(info)
 
+<<<<<<< HEAD
 	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
 	ui.add_child(menu)
 	var background = ColorRect.new()
@@ -1057,6 +982,8 @@ func make_ui():
 	show_screen("login")
 
 #input
+=======
+>>>>>>> 45bbd9c16d5d88b5b44210df523f33737a38fe67
 func _unhandled_input(event):
 	if event is InputEventMouse:
 		last_mouse = event.position
@@ -1097,9 +1024,9 @@ func _unhandled_input(event):
 		if event.physical_keycode in [KEY_W, KEY_S] and objects.has(selected):
 			var dir = 1 if event.physical_keycode == KEY_W else -1
 			if event.shift_pressed:
-				nudge(dir)                   # holding the keys repeats the small step
+				nudge(dir)
 			elif not event.echo:
-				change_floor(dir)            # one floor per press
+				change_floor(dir)
 		elif event.keycode == KEY_DELETE and objects.has(selected):
 			request_remove.rpc_id(1, selected)
 		elif event.keycode == KEY_C:
@@ -1110,6 +1037,13 @@ func _unhandled_input(event):
 			floors_on = not floors_on
 			for f in floors:
 				f.visible = floors_on
+
+
+func open_agent_viewer():
+	if multiplayer.multiplayer_peer is ENetMultiplayerPeer:
+		multiplayer.multiplayer_peer.close()
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	get_tree().change_scene_to_file(AGENT_VIEWER_SCENE)
 
 
 func handle_placing(event):
