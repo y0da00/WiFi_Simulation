@@ -1,89 +1,100 @@
 extends Node3D
 
 const DATA_FOLDER = "res://server_data/"
-const BOXES_FILE = DATA_FOLDER + "boxes.json"
 const USERS_FILE = DATA_FOLDER + "users.db"
 const PROJECTS_FILE = DATA_FOLDER + "projects.db"
-const MAIN_PROJECT = 1
+const TICKET_FILE = DATA_FOLDER + "ticket.secret"
+const TICKET_LIFE = 30
+const EMPTY_LIFE = 30
 const KEY_FILE = DATA_FOLDER + "server.key"
 const CERT_FILE = DATA_FOLDER + "server.crt"
 const PORT = 9080
 var server_address = "127.0.0.1"
-const FINE_STEP = 0.01
+const FINE_STEP = 0.01              
 const SEND_INTERVAL = 50
 const SETTLE_DELAY = 200
-const TURN_SPEED = 45.0
-const ORBIT_SPEED = 0.3
-const ZOOM_FACTOR = 0.85
-const ZOOM_MIN = 1.5
+const TURN_SPEED = 45.0              
+const ORBIT_SPEED = 0.3             
+const ZOOM_FACTOR = 0.85             
+const ZOOM_MIN = 1.5                 
 const ZOOM_MAX = 300.0
-const PITCH_MIN = -89.0
-const PITCH_MAX = -5.0
+const PITCH_MIN = -89.0             
+const PITCH_MAX = -5.0               
 
-const BuildingLoader = preload("res://building_loader.gd")
-const AGENT_VIEWER_SCENE = "res://rl/rl_building.tscn"
+const COLORS = {
+	"walls": Color(0.9, 0.9, 0.9), "railings": Color(0.3, 0.3, 0.3),
+	"stairs_elevators": Color(0.6, 0.6, 0.65), "floors": Color(0.55, 0.5, 0.45),
+	"ceilings": Color(0.8, 0.8, 0.75), "doors": Color(0.45, 0.28, 0.12), "windows": Color(0.2, 0.5, 1.0)}
 const BOX_COLOR = Color(0.2, 0.7, 0.3)
 const BOX_SELECTED = Color(1.0, 0.8, 0.1)
 const BOX_LOCKED = Color(0.8, 0.3, 0.3)
-const GHOST_OK = Color(0.2, 0.8, 0.3, 0.35)
-const GHOST_BAD = Color(0.9, 0.2, 0.2, 0.35)
+const GHOST_OK = Color(0.2, 0.8, 0.3, 0.35) 
+const GHOST_BAD = Color(0.9, 0.2, 0.2, 0.35) 
 
 
-var loader = null
-var data = {}
-var obstacles = []
-var levels = [0.0]
+enum {SOLID, SLAB, DOOR}
+const BLOCKING = {"walls": SOLID, "railings": SOLID, "windows": SOLID, "stairs_elevators": SOLID, "floors": SLAB, "ceilings": SLAB, "doors": DOOR}
 
-var objects = {}
+#building
+var data = {}                     
+var obstacles = []                   #{type, kind, poly, holes, rect, y0, y1}
+var levels = [0.0]                  
+
+#boxes
+var objects = {}                     #{size: Vector3, pos: Vector3, rot: float (radians, around Y), node, mat}
 var next_id = 1
-var selected = 0
+var selected = 0                     
 var locks = {}
 var dirty = false
 var settled = true
 var last_send = 0
-var dragging = false
+var drag_mode = ""
 var grab_offset = Vector3.ZERO
-var placing = false
-var ghost_rot = 0.0
-var last_mouse = Vector2.ZERO
+var placing = false                
 
-var pivot = Node3D.new()
+#camera
+var pivot = Node3D.new()             
 var cam = Camera3D.new()
-var orbiting = false
-var panning = false
 
+#scene
 var building = Node3D.new()
 var level_nodes = []
 var ceilings = []
 var floors = []
-var shown_floors = 1
-var ceilings_on = true
-var floors_on = true
 var boxes = Node3D.new()
-var ghost = MeshInstance3D.new()
-var ghost_mat = StandardMaterial3D.new()
+var ghost = MeshInstance3D.new()     
 
+#server
 var building_bytes = PackedByteArray()
 var building_size = 0
 var db
 var projects_db
 var players = {}
+var project = 0
+var project_file = ""
+var children = {}
+var secret = PackedByteArray()
 
+#interface
 var status = Label.new()
 var user_field = LineEdit.new()
 var menu = Control.new()
 var login_box = VBoxContainer.new()
 var projects_box = VBoxContainer.new()
 var project_list = VBoxContainer.new()
+var new_box = VBoxContainer.new()
+var title_field = LineEdit.new()
+var user_list = VBoxContainer.new()
 var main_ui = VBoxContainer.new()
-var user_label = Label.new()
 var pass_field = LineEdit.new()
 var login_request = PackedByteArray()
 var login_error = ""
+var enter_port = 0
+var enter_tries = 0
 var scale_label = Label.new()
 var floor_box = SpinBox.new()
 var info = Label.new()
-var size_boxes = []
+var size_boxes = []                 
 
 
 func _ready():
@@ -94,8 +105,8 @@ func _ready():
 	add_child(building)
 	add_child(boxes)
 	ghost.mesh = BoxMesh.new()
-	ghost_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	ghost.material_override = ghost_mat
+	ghost.material_override = StandardMaterial3D.new()
+	ghost.material_override.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	ghost.visible = false
 	add_child(ghost)
 	add_child(pivot)
@@ -103,8 +114,10 @@ func _ready():
 	make_ui()
 	multiplayer.auth_callback = login_answer
 	multiplayer.peer_authenticating.connect(func(id): multiplayer.send_auth(id, login_request))
-	multiplayer.connected_to_server.connect(func(): status.text = "Logged in as %s" % user_field.text.strip_edges())
-	multiplayer.connection_failed.connect(func(): status.text = login_error if login_error != "" else "Could not reach the server")
+	multiplayer.connected_to_server.connect(func():
+		enter_port = 0
+		status.text = "Logged in as %s" % user_field.text.strip_edges())
+	multiplayer.connection_failed.connect(could_not_connect)
 	multiplayer.server_disconnected.connect(disconnected)
 	scale_label.text = "Log in to load the building"
 	update_info()
@@ -113,27 +126,39 @@ func _ready():
 func start_server():
 	set_process(false)
 	Engine.max_fps = 60
-	var error = open_users()
+	var port = PORT
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--project="):
+			project = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--port="):
+			port = int(arg.get_slice("=", 1))
+	var error = open_projects()
 	if error == "":
-		error = open_projects()
-	if error == "":
-		error = load_main_building()
+		error = open_users() if project == 0 else load_project_building()
 	if error != "":
-		print(error)
+		say(error)
 		get_tree().quit(1)
 		return
-	load_boxes()
+	if project != 0:
+		load_boxes()
+	secret = ticket_secret()
 	var peer = ENetMultiplayerPeer.new()
-	if peer.create_server(PORT) != OK:
-		print("Could not listen on port %d" % PORT)
+	if peer.create_server(port) != OK:
+		say("Could not listen on port %d" % port)
 		get_tree().quit(1)
 		return
 	peer.host.dtls_server_setup(server_tls())
-	multiplayer.auth_callback = check_login
+	multiplayer.auth_callback = check_login if project == 0 else check_ticket
 	multiplayer.multiplayer_peer = peer
 	multiplayer.peer_connected.connect(player_joined)
 	multiplayer.peer_disconnected.connect(player_left)
-	print("Server listening on port %d" % PORT)
+	say("Server listening on port %d" % port)
+	if project != 0:
+		shut_down_when_empty()
+
+
+func say(text):
+	print(("[project %d] " % project if project != 0 else "") + text)
 
 
 func open_users():
@@ -143,9 +168,6 @@ func open_users():
 	db.verbosity_level = SQLite.QUIET
 	db.open_db()
 	db.query("CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY COLLATE NOCASE, salt TEXT NOT NULL, hash TEXT NOT NULL)")
-	db.query("PRAGMA table_info(users)")
-	if not "salt" in db.query_result.map(func(column): return column.name):
-		return "%s is in the old format without hashes: delete it and start again" % USERS_FILE
 	return ""
 
 
@@ -156,16 +178,14 @@ func open_projects():
 	projects_db.open_db()
 	projects_db.query("CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, building TEXT NOT NULL)")
 	projects_db.query("CREATE TABLE IF NOT EXISTS members (project INTEGER NOT NULL, user TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (project, user))")
-	projects_db.query_with_bindings("SELECT id FROM projects WHERE id = ?", [MAIN_PROJECT])
-	if projects_db.query_result.is_empty():
-		projects_db.query_with_bindings("INSERT INTO projects (id, name, building) VALUES (?, ?, ?)", [MAIN_PROJECT, "Main project", "draw.json"])
 	return ""
 
 
-func load_main_building():
-	projects_db.query_with_bindings("SELECT building FROM projects WHERE id = ?", [MAIN_PROJECT])
-	var path = DATA_FOLDER + projects_db.query_result[0].building
-	var text = BuildingLoader.read_text(path)
+func load_project_building():
+	projects_db.query_with_bindings("SELECT building FROM projects WHERE id = ?", [project])
+	project_file = projects_db.query_result[0].building.trim_suffix(".json")
+	var path = DATA_FOLDER + "draw/" + project_file + ".json"
+	var text = FileAccess.get_file_as_string(path)
 	if text == "":
 		return "Cannot open %s" % path
 	building_bytes = text.to_utf8_buffer()
@@ -177,6 +197,64 @@ func load_main_building():
 func is_member(project, name):
 	projects_db.query_with_bindings("SELECT user FROM members WHERE project = ? AND user = ?", [project, name])
 	return not projects_db.query_result.is_empty()
+
+
+func ticket_secret():
+	if not FileAccess.file_exists(TICKET_FILE):
+		FileAccess.open(TICKET_FILE, FileAccess.WRITE).store_buffer(Crypto.new().generate_random_bytes(32))
+	return FileAccess.get_file_as_bytes(TICKET_FILE)
+
+
+func sign_text(text):
+	return Crypto.new().hmac_digest(HashingContext.HASH_SHA256, secret, text.to_utf8_buffer()).hex_encode()
+
+
+func make_ticket(name, id):
+	var body = JSON.stringify({"name": name, "project": id, "expires": Time.get_unix_time_from_system() + TICKET_LIFE})
+	return JSON.stringify({"body": body, "sig": sign_text(body)})
+
+
+func check_ticket(id, bytes):
+	var ticket = JSON.parse_string(bytes.get_string_from_utf8())
+	var answer = "Bad ticket"
+	if ticket is Dictionary and ticket.get("body") is String and ticket.get("sig") == sign_text(ticket.body):
+		var body = JSON.parse_string(ticket.body)
+		if body.project != project:
+			answer = "This ticket is for another project"
+		elif body.expires < Time.get_unix_time_from_system():
+			answer = "The ticket expired, open the project again"
+		else:
+			answer = "ok"
+			players[id] = body.name
+	multiplayer.send_auth(id, answer.to_utf8_buffer())
+	if answer == "ok":
+		multiplayer.complete_auth(id)
+
+
+func child_port(id):
+	var child = children.get(id)
+	if child != null and OS.is_process_running(child.pid):
+		return child.port
+	var used = []
+	for c in children.values():
+		if OS.is_process_running(c.pid):
+			used.append(c.port)
+	var port = PORT + 1
+	while port in used:
+		port += 1
+	var args = ["--headless", "--path", ProjectSettings.globalize_path("res://"), "--", "--project=%d" % id, "--port=%d" % port]
+	var pid = OS.create_process(OS.get_executable_path(), args)
+	children[id] = {"pid": pid, "port": port}
+	say("Started project %d on port %d" % [id, port])
+	return port
+
+
+func shut_down_when_empty():
+	await get_tree().create_timer(EMPTY_LIFE).timeout
+	if multiplayer.get_peers().is_empty():
+		save_boxes()
+		say("Nobody is here, shutting down")
+		get_tree().quit()
 
 
 func server_tls():
@@ -199,7 +277,6 @@ func check_login(id, bytes):
 	if answer == "ok":
 		db.query_with_bindings("SELECT name FROM users WHERE name = ?", [request.name])
 		players[id] = db.query_result[0].name
-		projects_db.query_with_bindings("INSERT OR IGNORE INTO members (project, user) VALUES (?, ?)", [MAIN_PROJECT, players[id]])
 		multiplayer.complete_auth(id)
 
 
@@ -208,11 +285,6 @@ func login(request):
 		return "Bad login request"
 	var name = request.name
 	var password = request.password
-	if name.length() < 3 or name.length() > 20 or password.is_empty() or password.length() > 64:
-		return "Username must be 3-20 characters and the password 1-64"
-	for player in players.values():
-		if player.to_lower() == name.to_lower():
-			return "%s is already logged in" % name
 	db.query_with_bindings("SELECT salt, hash FROM users WHERE name = ?", [name])
 	var found = db.query_result
 	if request.get("mode") == "register":
@@ -231,54 +303,149 @@ func hash_password(password, salt):
 
 
 func player_joined(id):
-	print("%s joined as player %d, %d connected" % [players[id], id, multiplayer.get_peers().size()])
-	projects_db.query_with_bindings("SELECT projects.id, projects.name FROM projects JOIN members ON members.project = projects.id WHERE members.user = ?", [players[id]])
-	show_projects.rpc_id(id, projects_db.query_result)
-
-
-@rpc("any_peer", "call_remote", "reliable", 1)
-func open_project(project: int):
-	var id = multiplayer.get_remote_sender_id()
-	if project != MAIN_PROJECT or not is_member(project, players[id]):
+	say("%s joined as player %d, %d connected" % [players[id], id, multiplayer.get_peers().size()])
+	if project == 0:
+		send_projects(id)
 		return
-	print("%s opened project %d" % [players[id], project])
 	load_project.rpc_id(id, building_bytes, building_size)
 	for box in objects:
 		var o = objects[box]
 		add_object.rpc_id(id, box, o.size, o.pos, o.rot, locks.get(box, 0))
 
 
+func send_projects(id):
+	projects_db.query_with_bindings("SELECT projects.id, projects.name FROM projects JOIN members ON members.project = projects.id WHERE members.user = ?", [players[id]])
+	show_projects.rpc_id(id, projects_db.query_result)
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func request_users():
+	var id = multiplayer.get_remote_sender_id()
+	db.query_with_bindings("SELECT name FROM users WHERE name != ? ORDER BY name", [players[id]])
+	show_users.rpc_id(id, db.query_result.map(func(row): return row.name))
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func create_project(title: String, members: Array):
+	var id = multiplayer.get_remote_sender_id()
+	if title.strip_edges().is_empty():
+		return
+	var file = Crypto.new().generate_random_bytes(8).hex_encode()
+	DirAccess.make_dir_recursive_absolute(DATA_FOLDER + "draw")
+	DirAccess.make_dir_recursive_absolute(DATA_FOLDER + "boxes")
+	FileAccess.open(DATA_FOLDER + "draw/" + file + ".json", FileAccess.WRITE).store_string('{"apartments": []}')
+	FileAccess.open(DATA_FOLDER + "boxes/" + file + ".json", FileAccess.WRITE).store_string("[]")
+	projects_db.query_with_bindings("INSERT INTO projects (name, building) VALUES (?, ?)", [title.strip_edges(), file])
+	var new_id = projects_db.last_insert_rowid
+	for user in [players[id]] + members:
+		db.query_with_bindings("SELECT name FROM users WHERE name = ?", [str(user)])
+		if not db.query_result.is_empty():
+			projects_db.query_with_bindings("INSERT OR IGNORE INTO members (project, user) VALUES (?, ?)", [new_id, db.query_result[0].name])
+	say("%s created project %d (%s)" % [players[id], new_id, file])
+	send_projects(id)
+
+
+@rpc("authority", "call_remote", "reliable", 1)
+func show_users(names):
+	for child in user_list.get_children():
+		child.queue_free()
+	for user in names:
+		var box = CheckBox.new()
+		box.text = user
+		box.focus_mode = Control.FOCUS_NONE
+		user_list.add_child(box)
+	show_screen("new")
+
+
+func create_pressed():
+	var members = []
+	for box in user_list.get_children():
+		if box.button_pressed:
+			members.append(box.text)
+	get_viewport().gui_release_focus()
+	create_project.rpc_id(1, title_field.text, members)
+	title_field.clear()
+
+
+@rpc("any_peer", "call_remote", "reliable", 1)
+func open_project(chosen: int):
+	var id = multiplayer.get_remote_sender_id()
+	if not is_member(chosen, players[id]):
+		return
+	var port = child_port(chosen)
+	say("%s goes to project %d on port %d" % [players[id], chosen, port])
+	enter_project.rpc_id(id, port, make_ticket(players[id], chosen))
+
+
+@rpc("authority", "call_remote", "reliable", 1)
+func enter_project(port, ticket):
+	login_request = ticket.to_utf8_buffer()
+	enter_port = port
+	enter_tries = 0
+	switch_server.call_deferred(port)
+
+
+func could_not_connect():
+	if enter_port != 0 and login_error == "" and enter_tries < 20:
+		enter_tries += 1
+		await get_tree().create_timer(0.5).timeout
+		switch_server(enter_port)
+		return
+	enter_port = 0
+	status.text = login_error if login_error != "" else "Could not reach the server"
+	show_screen("login")
+
+
+func switch_server(port):
+	var peer = ENetMultiplayerPeer.new()
+	peer.create_client(server_address, port)
+	peer.host.dtls_client_setup(server_address, TLSOptions.client_unsafe())
+	multiplayer.multiplayer_peer = peer
+
+
 @rpc("authority", "call_remote", "reliable", 1)
 func show_projects(list):
 	for child in project_list.get_children():
 		child.queue_free()
-	for project in list:
+	for entry in list:
 		var button = Button.new()
-		button.text = project.name
+		button.text = entry.name
 		button.focus_mode = Control.FOCUS_NONE
 		button.pressed.connect(func():
-			status.text = "Loading %s ..." % project.name
-			open_project.rpc_id(1, project.id))
+			status.text = "Loading %s ..." % entry.name
+			open_project.rpc_id(1, entry.id))
 		project_list.add_child(button)
 	show_screen("projects")
 
 
 func player_left(id):
-	print("%s left, %d connected" % [players.get(id, "Player %d" % id), multiplayer.get_peers().size()])
+	say("%s left, %d connected" % [players.get(id, "Player %d" % id), multiplayer.get_peers().size()])
 	players.erase(id)
+	if project == 0:
+		return
 	for box in locks.keys():
 		if locks[box] == id:
 			set_lock.rpc(box, 0, objects[box].pos, objects[box].rot)
 	save_boxes()
+	if multiplayer.get_peers().is_empty():
+		shut_down_when_empty()
+
+
+func boxes_file():
+	return DATA_FOLDER + "boxes/" + project_file + ".json"
 
 
 func load_boxes():
-	if not FileAccess.file_exists(BOXES_FILE):
+	if not FileAccess.file_exists(boxes_file()):
 		return
-	for b in JSON.parse_string(FileAccess.get_file_as_string(BOXES_FILE)):
+	var json = JSON.new()
+	if json.parse(FileAccess.get_file_as_string(boxes_file())) != OK or not json.data is Array:
+		say("%s is broken or empty, starting without boxes" % boxes_file())
+		return
+	for b in json.data:
 		add_box(int(b.id), Vector3(b.size[0], b.size[1], b.size[2]), Vector3(b.pos[0], b.pos[1], b.pos[2]), b.rot)
 		next_id = max(next_id, int(b.id) + 1)
-	print("Loaded %d boxes" % objects.size())
+	say("Loaded %d boxes" % objects.size())
 
 
 func save_boxes():
@@ -286,8 +453,8 @@ func save_boxes():
 	for id in objects:
 		var o = objects[id]
 		list.append({"id": id, "size": [o.size.x, o.size.y, o.size.z], "pos": [o.pos.x, o.pos.y, o.pos.z], "rot": o.rot})
-	DirAccess.make_dir_recursive_absolute(DATA_FOLDER)
-	FileAccess.open(BOXES_FILE, FileAccess.WRITE).store_string(JSON.stringify(list, "\t"))
+	DirAccess.make_dir_recursive_absolute(DATA_FOLDER + "boxes")
+	FileAccess.open(boxes_file(), FileAccess.WRITE).store_string(JSON.stringify(list, "\t"))
 
 
 func join(mode):
@@ -304,9 +471,7 @@ func join(mode):
 	login_request = JSON.stringify({"mode": mode, "name": name, "password": pass_field.text}).to_utf8_buffer()
 	login_error = ""
 	var peer = ENetMultiplayerPeer.new()
-	if peer.create_client(server_address, PORT) != OK:
-		status.text = "Bad address"
-		return
+	peer.create_client(server_address, PORT)
 	peer.host.dtls_client_setup(server_address, TLSOptions.client_unsafe())
 	multiplayer.multiplayer_peer = peer
 	status.text = "Connecting ..."
@@ -323,6 +488,8 @@ func login_answer(id, bytes):
 
 
 func disconnected():
+	if enter_port != 0:
+		return
 	status.text = login_error if login_error != "" else "Server disconnected"
 	unload()
 	show_screen("login")
@@ -332,6 +499,7 @@ func show_screen(screen):
 	menu.visible = screen != "main"
 	login_box.visible = screen == "login"
 	projects_box.visible = screen == "projects"
+	new_box.visible = screen == "new"
 	main_ui.visible = screen == "main"
 	if screen == "login":
 		user_field.grab_focus()
@@ -347,10 +515,9 @@ func unload():
 	level_nodes.clear()
 	ceilings.clear()
 	floors.clear()
-	obstacles = []
+	obstacles.clear()
 	levels = [0.0]
 	data = {}
-	loader = null
 	scale_label.text = "Log in to load the building"
 
 
@@ -367,7 +534,7 @@ func load_project(bytes, size):
 	show_floors(levels.size())
 	scale_label.text = scale_text()
 	place_camera()
-	user_label.text = "Logged in as %s" % user_field.text.strip_edges()
+	scale_label.text = user_field.text.strip_edges() + "    " + scale_label.text
 	show_screen("main")
 
 
@@ -452,8 +619,6 @@ func request_remove(id: int):
 
 @rpc("authority", "call_local", "reliable", 1)
 func add_object(id, size, pos, rot, holder):
-	if data.is_empty() and not multiplayer.is_server():
-		return
 	add_box(id, size, pos, rot)
 	if holder != 0:
 		locks[id] = holder
@@ -476,7 +641,7 @@ func set_lock(id, holder, pos, rot):
 		selected = 0
 		dirty = false
 		settled = true
-		dragging = false
+		drag_mode = ""
 		update_info("Box %d is already taken by player %d" % [id, holder])
 	color_box(id)
 
@@ -524,16 +689,56 @@ func add_lights():
 	add_child(world_env)
 
 
-func load_building(text):
-	var model = BuildingLoader.new()
-	var error = model.parse(text)
-	if error != "":
+
+
+func load_building(text):                # will return an error if something went wrong
+	var parsed = JSON.parse_string(text)
+	if parsed == null:
 		return "The server sent a broken building file"
-	loader = model
-	data = model.data
-	obstacles = model.obstacles
-	levels = model.levels
+	data = parsed
+	for apt in data.apartments:
+		for kind in BLOCKING:
+			for piece in apt.get(kind, []):
+				add_obstacle(kind, piece)
+	find_levels()
 	return ""
+
+
+func plan(points):
+	var pts = PackedVector2Array()
+	for p in points:
+		pts.append(Vector2(p[0], p[1]))
+	return pts
+
+
+func add_obstacle(kind, piece):
+	var poly = plan(piece[0])
+	if poly.size() < 3:
+		return
+	var rect = Rect2(poly[0], Vector2.ZERO)
+	for p in poly:
+		rect = rect.expand(p)
+	var holes = []
+	for hole in piece[3]:
+		holes.append(plan(hole))
+	obstacles.append({"type": BLOCKING[kind], "kind": kind, "poly": poly, "holes": holes, "rect": rect,
+		"y0": piece[1], "y1": piece[1] + piece[2]})
+
+
+
+func find_levels():
+	var heights = []
+	for o in obstacles:
+		if o.kind == "floors":
+			heights.append(o.y1)
+	heights.sort()
+	levels = []
+	for h in heights:
+		if levels.is_empty() or h > levels[-1] + 1.5:
+			levels.append(h)
+	if levels.is_empty():
+		levels = [0.0]
+
 
 
 func scale_text():
@@ -555,37 +760,73 @@ func scale_text():
 	return "Scale: " + ", ".join(parts)
 
 
+func make_piece(piece):
+	var shape = prism(piece[0], piece[1], piece[2])
+	if piece[3].is_empty():
+		return shape
+	var combiner = CSGCombiner3D.new()          # piece with holes, cuts them out
+	combiner.add_child(shape)
+	for hole in piece[3]:
+		var cut = prism(hole, piece[1] - 0.02, piece[2] + 0.04)
+		cut.operation = CSGShape3D.OPERATION_SUBTRACTION
+		combiner.add_child(cut)
+	return combiner
+
+
+func prism(points, elevation, height): #draws everything
+	var c = CSGPolygon3D.new()
+	c.polygon = plan(points)
+	c.depth = height
+	c.rotation_degrees.x = 90      
+	c.position.y = elevation
+	return c
+
+
 func build_building():
-	var nodes = loader.build_visuals(building)
-	level_nodes = nodes.levels
-	floors = nodes.floors
-	ceilings = nodes.ceilings
+	for i in levels.size():
+		var level = Node3D.new()
+		level_nodes.append(level)
+		floors.append(Node3D.new())
+		ceilings.append(Node3D.new())
+		level.add_child(floors[i])
+		level.add_child(ceilings[i])
+		building.add_child(level)
+	for kind in COLORS:
+		var mat = StandardMaterial3D.new()
+		mat.albedo_color = COLORS[kind]
+		for apt in data.apartments:
+			for piece in apt.get(kind, []):
+				var node = make_piece(piece)
+				node.material_override = mat
+				var i = level_of(piece[1] + piece[2]) if kind == "floors" else level_of(piece[1] + piece[2] / 2)
+				var parent = ceilings[i] if kind == "ceilings" else floors[i] if kind == "floors" else level_nodes[i]
+				parent.add_child(node)
 
 
 func show_floors(value):
 	get_viewport().gui_release_focus()
-	shown_floors = int(value)
 	for i in level_nodes.size():
-		level_nodes[i].visible = i < shown_floors
+		level_nodes[i].visible = i < value
 	for id in objects:
 		show_box(id)
 	if objects.has(selected) and not objects[selected].node.visible:
 		select(0)
 	if placing:
-		move_ghost(last_mouse)
+		move_ghost(get_viewport().get_mouse_position())
 	update_info()
 
 
 func show_box(id):
 	var o = objects[id]
-	o.node.visible = level_of(o.pos.y - o.size.y / 2) < shown_floors
+	o.node.visible = level_of(o.pos.y - o.size.y / 2) < floor_box.value
 
 
-func box_y(size, level):
+
+func box_y(size, level):                 # y of the box centre when it stands on that floor
 	return levels[level] + size.y / 2
 
 
-func level_of(bottom):
+func level_of(bottom):                   # the floor at or just below height bottom
 	var level = 0
 	for i in levels.size():
 		if levels[i] <= bottom + 0.01:
@@ -593,11 +834,11 @@ func level_of(bottom):
 	return level
 
 
-func blocks_height(o, y0, y1):
-	if o.type == BuildingLoader.DOOR:
+func blocks_height(o, y0, y1):           
+	if o.type == DOOR:                   
 		return y1 > o.y1 + 0.02 and y0 < o.y1
-	if o.type == BuildingLoader.SLAB:
-		return o.y0 > y0 + 0.3 and o.y0 < y1 - 0.02
+	if o.type == SLAB:                   # a floor or ceiling only blocks a box poking up into it
+		return o.y0 > y0 + 0.3 and o.y0 < y1 - 0.02      
 	return y1 - 0.02 > o.y0 and y0 + 0.02 < o.y1
 
 
@@ -610,7 +851,7 @@ func polygon_area(poly):
 
 func overlaps(box_poly, o):
 	var parts = Geometry2D.intersect_polygons(box_poly, o.poly)
-	for hole in o.holes:
+	for hole in o.holes:                 # inside a hole of the piece 
 		var left = []
 		for part in parts:
 			left.append_array(Geometry2D.clip_polygons(part, hole))
@@ -621,19 +862,20 @@ func overlaps(box_poly, o):
 	return false
 
 
+
 func footprint(size, pos, rot):
-	var half = Vector2(size.x, size.z) / 2 - Vector2(0.01, 0.01)
+	var half = Vector2(size.x, size.z) / 2 - Vector2(0.01, 0.01)   # may touch a wall
 	var c = Vector2(pos.x, pos.z)
 	var poly = PackedVector2Array()
 	for corner in [Vector2(-half.x, -half.y), Vector2(half.x, -half.y), half, Vector2(-half.x, half.y)]:
-		poly.append(c + corner.rotated(-rot))
+		poly.append(c + corner.rotated(-rot))  
 	return poly
 
 
 func fits(size, pos, rot):
 	var y0 = pos.y - size.y / 2
 	var y1 = pos.y + size.y / 2
-	if y0 < levels[0] - 0.01:
+	if y0 < levels[0] - 0.01:            
 		return false
 	var box_poly = footprint(size, pos, rot)
 	var rect = Rect2(box_poly[0], Vector2.ZERO)
@@ -643,6 +885,7 @@ func fits(size, pos, rot):
 		if o.rect.intersects(rect) and blocks_height(o, y0, y1) and overlaps(box_poly, o):
 			return false
 	return true
+
 
 
 func add_box(id, size, pos, rot):
@@ -664,6 +907,7 @@ func remove_box(id):
 	locks.erase(id)
 	if selected == id:
 		selected = 0
+		drag_mode = ""
 	update_info()
 
 
@@ -708,7 +952,7 @@ func update_info(message = ""):
 	if message != "":
 		info.text = message
 	elif placing:
-		info.text = "Click where the new box should go on floor %d    Hold R: turn it    Esc: cancel" % shown_floors
+		info.text = "Click where the new box should go on floor %d    Hold R: turn it    Esc: cancel" % floor_box.value
 	elif not objects.has(selected):
 		info.text = "Click a box to select it"
 	else:
@@ -720,10 +964,11 @@ func update_info(message = ""):
 			posmod(roundi(rad_to_deg(o.rot)), 360)]
 
 
+#moves box along all levels
 func change_floor(dir):
 	var o = objects[selected]
 	var level = level_of(o.pos.y - o.size.y / 2) + dir
-	if level < 0 or level >= shown_floors:
+	if level < 0 or level >= floor_box.value:
 		return
 	var pos = Vector3(o.pos.x, box_y(o.size, level), o.pos.z)
 	if fits(o.size, pos, o.rot):
@@ -732,6 +977,7 @@ func change_floor(dir):
 		update_info("Box %d does not fit on floor %d at this spot: drag it somewhere else first" % [selected, level + 1])
 
 
+#small 1cm step limited to the current level
 func nudge(dir):
 	var o = objects[selected]
 	var bottom = o.pos.y - o.size.y / 2
@@ -746,12 +992,12 @@ func nudge(dir):
 		update_info("Box %d cannot go %s here: something is in the way" % [selected, "higher" if dir > 0 else "lower"])
 
 
+# box rotation (TODO: rot in both directions)
 func turn(delta):
 	var step = deg_to_rad(TURN_SPEED) * delta * (-1.0 if Input.is_key_pressed(KEY_SHIFT) else 1.0)
 	if placing:
-		ghost_rot += step
-		ghost.rotation.y = ghost_rot
-		move_ghost(last_mouse)
+		ghost.rotation.y += step
+		move_ghost(get_viewport().get_mouse_position())
 	elif objects.has(selected):
 		var o = objects[selected]
 		if fits(o.size, o.pos, o.rot + step):
@@ -763,7 +1009,9 @@ func turn(delta):
 			update_info("Box %d cannot turn further here: it would hit something" % selected)
 
 
-func box_under_mouse(mouse):
+
+#box selection with mouse
+func box_under_mouse(mouse):            
 	var from = cam.project_ray_origin(mouse)
 	var dir = cam.project_ray_normal(mouse)
 	var best = 0
@@ -779,10 +1027,12 @@ func box_under_mouse(mouse):
 			best_dist = local_from.distance_to(hit)
 	return best
 
-func mouse_on_plane(mouse, y):
+#where the mouse ray crosses the horizontal plane at height y
+func mouse_on_plane(mouse, y):           
 	return Plane(Vector3.UP, y).intersects_ray(cam.project_ray_origin(mouse), cam.project_ray_normal(mouse))
 
 
+#drag the object, when hitting and obstacle it moves only when the mouse is free again
 func drag_to(mouse):
 	var o = objects[selected]
 	var here = o.pos
@@ -798,13 +1048,9 @@ func drag_to(mouse):
 
 func add_box_pressed():
 	get_viewport().gui_release_focus()
-	if data.is_empty():
-		update_info("Log in first")
-		return
 	for box in size_boxes:
 		box.apply()
 	ghost.mesh.size = Vector3(size_boxes[0].value, size_boxes[1].value, size_boxes[2].value)
-	ghost.rotation.y = ghost_rot
 	placing = true
 	update_info()
 
@@ -814,8 +1060,9 @@ func stop_placing():
 	ghost.visible = false
 	update_info()
 
-func placing_position(mouse):
-	var top = levels[shown_floors - 1]
+#on the highest shown floor, under the mouse
+func placing_position(mouse):     
+	var top = levels[int(floor_box.value) - 1]
 	var p = mouse_on_plane(mouse, top)
 	return null if p == null else Vector3(p.x, top + ghost.mesh.size.y / 2, p.z)
 
@@ -825,19 +1072,19 @@ func move_ghost(mouse):
 	ghost.visible = pos != null
 	if pos != null:
 		ghost.position = pos
-		ghost_mat.albedo_color = GHOST_OK if fits(ghost.mesh.size, pos, ghost_rot) else GHOST_BAD
+		ghost.material_override.albedo_color = GHOST_OK if fits(ghost.mesh.size, pos, ghost.rotation.y) else GHOST_BAD
 
 
 func place_box(mouse):
 	var pos = placing_position(mouse)
-	if pos == null or not fits(ghost.mesh.size, pos, ghost_rot):
-		return
+	if pos == null or not fits(ghost.mesh.size, pos, ghost.rotation.y):
+		return                           
 	stop_placing()
-	request_add.rpc_id(1, ghost.mesh.size, pos, ghost_rot)
+	request_add.rpc_id(1, ghost.mesh.size, pos, ghost.rotation.y)
 
 
 func place_camera():
-	var area = obstacles[0].rect
+	var area = Rect2(-5, -5, 10, 10) if obstacles.is_empty() else obstacles[0].rect
 	for o in obstacles:
 		area = area.merge(o.rect)
 	pivot.position = Vector3(area.get_center().x, levels[-1], area.get_center().y)
@@ -880,7 +1127,6 @@ func make_ui():
 	var rows = main_ui
 	rows.position = Vector2(10, 10)
 	ui.add_child(rows)
-	rows.add_child(user_label)
 	rows.add_child(scale_label)
 
 	var floor_row = HBoxContainer.new()
@@ -914,13 +1160,6 @@ func make_ui():
 	add_button.focus_mode = Control.FOCUS_NONE
 	add_button.pressed.connect(add_box_pressed)
 	add_row.add_child(add_button)
-
-	var agent_button = Button.new()
-	agent_button.text = "Evacuation agent viewer"
-	agent_button.focus_mode = Control.FOCUS_NONE
-	agent_button.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-	agent_button.pressed.connect(open_agent_viewer)
-	rows.add_child(agent_button)
 
 	rows.add_child(info)
 
@@ -960,16 +1199,33 @@ func make_ui():
 	var add_project = Button.new()
 	add_project.text = "Add project"
 	add_project.focus_mode = Control.FOCUS_NONE
-	add_project.pressed.connect(func(): status.text = "Adding projects is not available yet")
+	add_project.pressed.connect(func(): request_users.rpc_id(1))
 	projects_box.add_child(add_project)
+
+	column.add_child(new_box)
+	title_field.placeholder_text = "Project name"
+	new_box.add_child(title_field)
+	var scroll = ScrollContainer.new()
+	scroll.custom_minimum_size.y = 200
+	user_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(user_list)
+	new_box.add_child(scroll)
+	var new_buttons = HBoxContainer.new()
+	new_box.add_child(new_buttons)
+	for action in [["Create", create_pressed], ["Back", show_screen.bind("projects")]]:
+		var button = Button.new()
+		button.text = action[0]
+		button.focus_mode = Control.FOCUS_NONE
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.pressed.connect(action[1])
+		new_buttons.add_child(button)
 
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	column.add_child(status)
 	show_screen("login")
 
+#input
 func _unhandled_input(event):
-	if event is InputEventMouse:
-		last_mouse = event.position
 	if placing and handle_placing(event):
 		return
 	if event is InputEventMouseButton:
@@ -983,50 +1239,40 @@ func _unhandled_input(event):
 					select(id)
 					var p = mouse_on_plane(event.position, objects[id].pos.y)
 					grab_offset = objects[id].pos - p if p != null else Vector3.ZERO
-					dragging = true
+					drag_mode = "box"
 				elif event.pressed:
 					select(0)
-					orbiting = true
+					drag_mode = "orbit"
 				else:
-					orbiting = false
-					dragging = false
+					drag_mode = ""
 			MOUSE_BUTTON_RIGHT:
-				panning = event.pressed
+				drag_mode = "pan" if event.pressed else ""
 			MOUSE_BUTTON_WHEEL_UP when event.pressed:
 				zoom_at(event.position, ZOOM_FACTOR)
 			MOUSE_BUTTON_WHEEL_DOWN when event.pressed:
 				zoom_at(event.position, 1.0 / ZOOM_FACTOR)
 	elif event is InputEventMouseMotion:
-		if dragging:
-			drag_to(event.position)
-		elif orbiting:
-			orbit(event.relative)
-		elif panning:
-			pan(event.position, event.relative)
+		match drag_mode:
+			"box": drag_to(event.position)
+			"orbit": orbit(event.relative)
+			"pan": pan(event.position, event.relative)
 	elif event is InputEventKey and event.pressed:
 		if event.physical_keycode in [KEY_W, KEY_S] and objects.has(selected):
 			var dir = 1 if event.physical_keycode == KEY_W else -1
 			if event.shift_pressed:
-				nudge(dir)
+				nudge(dir)                   # holding the keys repeats the small step
 			elif not event.echo:
-				change_floor(dir)
+				change_floor(dir)            # one floor per press
 		elif event.keycode == KEY_DELETE and objects.has(selected):
 			request_remove.rpc_id(1, selected)
 		elif event.keycode == KEY_C:
-			ceilings_on = not ceilings_on
+			var on = not ceilings[0].visible
 			for c in ceilings:
-				c.visible = ceilings_on
+				c.visible = on
 		elif event.keycode == KEY_F:
-			floors_on = not floors_on
+			var on = not floors[0].visible
 			for f in floors:
-				f.visible = floors_on
-
-
-func open_agent_viewer():
-	if multiplayer.multiplayer_peer is ENetMultiplayerPeer:
-		multiplayer.multiplayer_peer.close()
-	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
-	get_tree().change_scene_to_file(AGENT_VIEWER_SCENE)
+				f.visible = on
 
 
 func handle_placing(event):
