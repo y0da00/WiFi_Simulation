@@ -1,2 +1,12 @@
 #!/usr/bin/env bash
-exec /usr/bin/godot --path "$(cd "$(dirname "$0")" && pwd)/godot_sim_updated/godot-sim-4" res://rl/rl_building.tscn "$@"
+GODOT_BIN="${GODOT:-}"
+if [ -z "$GODOT_BIN" ]; then
+	GODOT_BIN="$(command -v godot 2>/dev/null || true)"
+fi
+if [ -z "$GODOT_BIN" ] && [ -x "$HOME/.local/bin/godot" ]; then
+	GODOT_BIN="$HOME/.local/bin/godot"
+fi
+if [ -z "$GODOT_BIN" ]; then
+	GODOT_BIN="/usr/bin/godot"
+fi
+exec "$GODOT_BIN" --path "$(cd "$(dirname "$0")" && pwd)/godot_sim_updated/godot-sim-4" res://rl/rl_building.tscn "$@"

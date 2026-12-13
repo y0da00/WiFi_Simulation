@@ -9,6 +9,8 @@ const EMPTY_LIFE = 30
 const KEY_FILE = DATA_FOLDER + "server.key"
 const CERT_FILE = DATA_FOLDER + "server.crt"
 const PORT = 9080
+const SimHost = preload("res://rl/sim_host.gd")
+const SimClient = preload("res://rl/sim_client.gd")
 var server_address = "127.0.0.1"
 const FINE_STEP = 0.01              
 const SEND_INTERVAL = 50
@@ -74,6 +76,8 @@ var project = 0
 var project_file = ""
 var children = {}
 var secret = PackedByteArray()
+var sim_host = null
+var sim_client = null
 
 #interface
 var status = Label.new()
@@ -95,10 +99,14 @@ var scale_label = Label.new()
 var floor_box = SpinBox.new()
 var info = Label.new()
 var size_boxes = []                 
+var sim_agents = SpinBox.new()
+var sim_label = Label.new()
+var sim_only = CheckBox.new()
+var sim_pause = Button.new()
 
 
 func _ready():
-	if DisplayServer.get_name() == "headless":
+	if DisplayServer.get_name() == "headless" and not "--client" in OS.get_cmdline_user_args():
 		start_server()
 		return
 	add_lights()
@@ -111,6 +119,10 @@ func _ready():
 	add_child(ghost)
 	add_child(pivot)
 	pivot.add_child(cam)
+	sim_client = SimClient.new()
+	add_child(sim_client)
+	sim_client.setup(self)
+	sim_client.changed.connect(update_sim_ui)
 	make_ui()
 	multiplayer.auth_callback = login_answer
 	multiplayer.peer_authenticating.connect(func(id): multiplayer.send_auth(id, login_request))
@@ -141,6 +153,7 @@ func start_server():
 		return
 	if project != 0:
 		load_boxes()
+		start_sim_host()
 	secret = ticket_secret()
 	var peer = ENetMultiplayerPeer.new()
 	if peer.create_server(port) != OK:
@@ -155,6 +168,17 @@ func start_server():
 	say("Server listening on port %d" % port)
 	if project != 0:
 		shut_down_when_empty()
+
+
+func start_sim_host():
+	sim_host = SimHost.new()
+	var problem = sim_host.setup(self)
+	if problem != "":
+		say(problem)
+		sim_host = null
+		return
+	add_child(sim_host)
+	say("Agent simulations: workers report on local port %d" % sim_host.link_port)
 
 
 func say(text):
@@ -253,6 +277,8 @@ func shut_down_when_empty():
 	await get_tree().create_timer(EMPTY_LIFE).timeout
 	if multiplayer.get_peers().is_empty():
 		save_boxes()
+		if sim_host != null:
+			sim_host.stop_all()
 		say("Nobody is here, shutting down")
 		get_tree().quit()
 
@@ -423,6 +449,8 @@ func player_left(id):
 	players.erase(id)
 	if project == 0:
 		return
+	if sim_host != null:
+		sim_host.stop(id, "player left")
 	for box in locks.keys():
 		if locks[box] == id:
 			set_lock.rpc(box, 0, objects[box].pos, objects[box].rot)
@@ -507,6 +535,8 @@ func show_screen(screen):
 
 func unload():
 	stop_placing()
+	if sim_client != null:
+		sim_client.clear()
 	for id in objects.keys():
 		remove_box(id)
 	locks.clear()
@@ -669,6 +699,76 @@ func fix_box(id, pos, rot):
 func remove_object(id):
 	if objects.has(id):
 		remove_box(id)
+
+
+@rpc("any_peer", "call_remote", "reliable", 2)
+func sim_start(options: Dictionary):
+	if sim_host != null and players.has(multiplayer.get_remote_sender_id()):
+		sim_host.start(multiplayer.get_remote_sender_id(), options)
+
+
+@rpc("any_peer", "call_remote", "reliable", 2)
+func sim_command(command: String, payload: Dictionary):
+	if sim_host != null and players.has(multiplayer.get_remote_sender_id()):
+		sim_host.command(multiplayer.get_remote_sender_id(), command, payload)
+
+
+@rpc("authority", "call_remote", "reliable", 2)
+func sim_event(info: Dictionary):
+	if sim_client != null:
+		sim_client.on_event(info)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered", 3)
+func sim_frame(stats: Dictionary, agents: PackedFloat32Array):
+	if sim_client != null:
+		sim_client.on_frame(stats, agents)
+
+
+func make_sim_ui(rows):
+	var sim_row = HBoxContainer.new()
+	rows.add_child(sim_row)
+	var label = Label.new()
+	label.text = "Agents"
+	sim_row.add_child(label)
+	sim_agents.min_value = 1
+	sim_agents.max_value = 64
+	sim_agents.step = 1
+	sim_agents.value = 12
+	sim_agents.custom_minimum_size.x = 80
+	sim_row.add_child(sim_agents)
+	sim_pause.text = "Pause"
+	for action in [["Run on server", run_sim_pressed], ["Pause", toggle_sim_pause], ["Reset", func(): sim_client.command("reset")],
+			["Stop", func(): sim_client.command("stop")], ["Clear sim boxes", func(): sim_client.clear_private()]]:
+		var button = sim_pause if action[0] == "Pause" else Button.new()
+		button.text = action[0]
+		button.focus_mode = Control.FOCUS_NONE
+		button.pressed.connect(action[1])
+		sim_row.add_child(button)
+	sim_only.text = "Sim-only box"
+	sim_only.focus_mode = Control.FOCUS_NONE
+	sim_only.tooltip_text = "New boxes go only into your own server simulation instead of the shared scene"
+	sim_row.add_child(sim_only)
+	rows.add_child(sim_label)
+	update_sim_ui()
+
+
+func run_sim_pressed():
+	get_viewport().gui_release_focus()
+	sim_agents.apply()
+	sim_client.start({"agents": int(sim_agents.value), "drill": true})
+
+
+func toggle_sim_pause():
+	var paused = sim_client.stats.get("paused", false)
+	sim_client.command("resume" if paused else "pause")
+
+
+func update_sim_ui():
+	if sim_client == null:
+		return
+	sim_label.text = sim_client.status_text()
+	sim_pause.text = "Resume" if sim_client.stats.get("paused", false) else "Pause"
 
 
 func add_lights():
@@ -1080,6 +1180,10 @@ func place_box(mouse):
 	if pos == null or not fits(ghost.mesh.size, pos, ghost.rotation.y):
 		return                           
 	stop_placing()
+	if sim_only.button_pressed:
+		sim_client.add_private_box(ghost.mesh.size, pos, ghost.rotation.y)
+		update_info("Sim-only box added: only your server simulation sees it")
+		return
 	request_add.rpc_id(1, ghost.mesh.size, pos, ghost.rotation.y)
 
 
@@ -1162,6 +1266,7 @@ func make_ui():
 	add_row.add_child(add_button)
 
 	rows.add_child(info)
+	make_sim_ui(rows)
 
 	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
 	ui.add_child(menu)
@@ -1290,6 +1395,8 @@ func handle_placing(event):
 
 func _process(delta):
 	sync_box()
+	if sim_client != null and sim_client.running():
+		update_sim_ui()
 	if get_viewport().gui_get_focus_owner() != null:     # typing in a field
 		return
 	if Input.is_physical_key_pressed(KEY_R):

@@ -26,6 +26,17 @@ func setup(longest_distance: float, use_curriculum: bool) -> void:
 	level = 0 if enabled else max_level
 
 
+func rescale(longest_distance: float) -> void:
+	var fraction = float(level) / max(max_level, 1)
+	var was_max = level >= max_level
+	step = max(DISTANCE_STEP, (longest_distance - START_DISTANCE) / MAX_LEVELS)
+	max_level = max(int(ceil((longest_distance - START_DISTANCE) / step)), 0) + 1
+	if not enabled or was_max:
+		level = max_level
+	else:
+		level = clampi(int(round(fraction * max_level)), 0, max_level)
+
+
 func spawn_limit() -> float:
 	if level >= max_level:
 		return INF

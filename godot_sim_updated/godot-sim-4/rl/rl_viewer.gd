@@ -4,44 +4,46 @@ const CameraScript = preload("res://rl/rl_camera.gd")
 const HudScript = preload("res://rl/rl_hud.gd")
 const OverlayScript = preload("res://rl/nav_overlay.gd")
 const Rewards = preload("res://rl/evac_rewards.gd")
+const MeshBuilder = preload("res://rl/mesh_builder.gd")
 
 const SPEEDS = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
 const REFRESH_SECONDS = 0.1
+const PICK_RADIUS = 1.0
+const STAMINA_BAR = 12
 const COLOR_MOVING = Color(0.20, 0.82, 0.34)
+const COLOR_SPRINTING = Color(0.98, 0.86, 0.12)
+const COLOR_EXHAUSTED = Color(0.85, 0.2, 0.55)
 const COLOR_SLOW = Color(0.62, 0.36, 0.95)
 const COLOR_STUMBLED = Color(0.95, 0.42, 0.12)
 const COLOR_EVACUATED = Color(0.25, 0.72, 1.0)
-const HELP_TEXT = """CONTROLS
+const COLOR_MANUAL = Color(1.0, 1.0, 1.0)
+const HELP_TEXT = """CONTROLS (F1 hide)
 Camera
-  W A S D        fly (Shift = faster)
+  W/S/D, RMB+A   fly (Shift faster)
   E / Q          up / down
-  Right drag     orbit
-  Middle drag    pan
+  RMB / MMB      orbit / pan
   Wheel          zoom
-  F              follow selected agent
-  R              reset view
-  T              top-down view on/off
-Agents and floors
-  Tab / N        next agent (Shift+Tab back)
-  1-9            show that floor
-  0              floor follows the agent
-  PgUp / PgDn    floor up / down
-  Enter          restart episode (whole drill)
-Simulation (viewer only)
-  + / -          simulation speed
-  Space          pause
-  M              driver: policy / guide / manual
-  Arrow keys     walk (manual driver)
-Overlays
-  P route   V rays   G distance map
-  L              agent color legend
-  H hide HUD    F1 / ? this help
-  Esc            back to the building editor"""
+  F follow   R reset   T top-down
+Agents & Floors
+  Tab / N        next agent (Shift back)
+  Click          select agent
+  A + Click      place agent (Shift+A all)
+  Del / X        remove agent
+  1-9            show floor
+  PgUp / PgDn    floor up / down (or HUD)
+  0 / Follow     floor follows agent
+  Enter          restart episode / drill
+Sim & Overlays
+  + / -  speed   Space  pause   M  driver
+  Arrows walk (manual, Shift sprint)
+  P route  V rays  G map  L legend  H HUD
+  Esc            back to editor"""
 
 var world
 var camera
 var hud
 var overlay
+var building_node: Node3D
 var visuals := {}
 var selected := 0
 var shown_floor := 0
@@ -49,6 +51,8 @@ var auto_floor := true
 var speed_index := 2
 var refresh_left := 0.0
 var seen_drill := 0
+var placing := false
+var tints := {}
 
 
 func _ready() -> void:
@@ -58,10 +62,7 @@ func _ready() -> void:
 func setup(w) -> void:
 	world = w
 	add_lights()
-	var building = Node3D.new()
-	building.name = "Building"
-	world.add_child(building)
-	visuals = world.loader.build_visuals(building, true)
+	build_building()
 	overlay = OverlayScript.new()
 	overlay.name = "NavOverlay"
 	world.add_child(overlay)
@@ -75,14 +76,27 @@ func setup(w) -> void:
 	add_child(hud)
 	hud.set_help(HELP_TEXT)
 	hud.set_legend([
-		{"label": "moving", "color": COLOR_MOVING},
+		{"label": "walking", "color": COLOR_MOVING},
+		{"label": "sprinting", "color": COLOR_SPRINTING},
+		{"label": "exhausted", "color": COLOR_EXHAUSTED},
 		{"label": "slow", "color": COLOR_SLOW},
 		{"label": "stumbled", "color": COLOR_STUMBLED},
 		{"label": "evacuated", "color": COLOR_EVACUATED},
+		{"label": "exit frame", "color": world.EXIT_GREEN},
+		{"label": "blocked exit", "color": world.BLOCKED_RED},
 	])
+	hud.floor_up_pressed.connect(on_floor_up)
+	hud.floor_down_pressed.connect(on_floor_down)
+	hud.floor_top_pressed.connect(on_floor_top)
+	hud.floor_bottom_pressed.connect(on_floor_bottom)
+	hud.floor_follow_pressed.connect(on_floor_follow)
+	world.world_rebuilt.connect(on_world_rebuilt)
 	if world.drill:
 		seen_drill = world.drill_serial
-	select(0)
+	if world.controllers.is_empty():
+		show_floor(0)
+	else:
+		select(0)
 	camera.distance = 14.0
 	camera.pitch = -60.0
 	if not world.training:
@@ -91,6 +105,32 @@ func setup(w) -> void:
 		hud.show_toast("Drill    %s    F1 for help" % world.driver_name())
 	else:
 		hud.show_toast("Driver: %s    F1 for help" % world.driver_name())
+
+
+func build_building() -> void:
+	if building_node != null and is_instance_valid(building_node):
+		building_node.get_parent().remove_child(building_node)
+		building_node.queue_free()
+	building_node = Node3D.new()
+	building_node.name = "Building"
+	world.add_child(building_node)
+	visuals = MeshBuilder.build(world.loader, building_node, true, world.nav)
+
+
+func on_world_rebuilt() -> void:
+	build_building()
+	if overlay != null and is_instance_valid(overlay):
+		world.remove_child(overlay)
+		overlay.queue_free()
+	overlay = OverlayScript.new()
+	overlay.name = "NavOverlay"
+	world.add_child(overlay)
+	overlay.setup(world)
+	camera.set_home(world.loader.area(), world.loader.levels[-1])
+	tints.clear()
+	show_floor(clamp(shown_floor, 0, world.loader.levels.size() - 1))
+	hud.show_toast("New building: %s  rot %d  %s" % [world.building_path.get_file(), roundi(world.building_rotation),
+		"mirrored" if world.building_mirror else ""])
 
 
 func show_error(w, message: String) -> void:
@@ -114,6 +154,7 @@ func add_lights() -> void:
 func controller():
 	if world == null or world.controllers.is_empty():
 		return null
+	selected = clamp(selected, 0, world.controllers.size() - 1)
 	return world.controllers[selected]
 
 
@@ -126,15 +167,75 @@ func select(index: int) -> void:
 		show_floor(view_floor(controller()))
 
 
+func select_controller(c) -> void:
+	var index = world.controllers.find(c)
+	if index >= 0:
+		select(index)
+
+
 func show_floor(index: int) -> void:
 	var count = world.loader.levels.size()
+	if count <= 0:
+		return
 	shown_floor = clamp(index, 0, count - 1)
 	for i in count:
 		visuals.levels[i].visible = i <= shown_floor
 		visuals.ceilings[i].visible = i < shown_floor
 	overlay.set_shown_floor(shown_floor)
+	world.set_decor_floor(shown_floor)
 	for c in world.controllers:
 		c.agent.visible = agent_shown(c)
+	if hud != null:
+		hud.set_floor_info(shown_floor, count, auto_floor)
+
+
+func goto_floor(index: int) -> void:
+	if world == null or world.loader == null or world.loader.levels.is_empty():
+		return
+	auto_floor = false
+	show_floor(index)
+	if camera != null:
+		camera.focus_height(world.loader.levels[shown_floor])
+	refresh_left = 0.0
+	hud.show_toast("Floor %d / %d" % [shown_floor + 1, world.loader.levels.size()])
+
+
+func step_floor(delta: int) -> void:
+	goto_floor(shown_floor + delta)
+
+
+func enable_auto_floor() -> void:
+	if world == null or world.loader == null:
+		return
+	auto_floor = true
+	if not world.controllers.is_empty():
+		select(selected)
+	else:
+		show_floor(shown_floor)
+	refresh_left = 0.0
+	hud.show_toast("Floor follows the agent")
+
+
+func on_floor_up() -> void:
+	step_floor(1)
+
+
+func on_floor_down() -> void:
+	step_floor(-1)
+
+
+func on_floor_top() -> void:
+	if world == null or world.loader == null:
+		return
+	goto_floor(world.loader.levels.size() - 1)
+
+
+func on_floor_bottom() -> void:
+	goto_floor(0)
+
+
+func on_floor_follow() -> void:
+	enable_auto_floor()
 
 
 func view_floor(c) -> int:
@@ -142,11 +243,22 @@ func view_floor(c) -> int:
 
 
 func agent_shown(c) -> bool:
-	if c.retired:
+	if c.retired or c.dormant:
 		return false
 	if c.stair != null:
 		return c.stair.lo == shown_floor or c.stair.hi == shown_floor
 	return c.floor_index == shown_floor
+
+
+func local_of(c, v: Vector2) -> Vector2:
+	if c.has_method("world_to_local"):
+		return c.world_to_local(v)
+	if c.has_method("to_local_2d"):
+		return c.to_local_2d(v)
+	var yaw = c.agent.heading_yaw()
+	var f = Vector2(-sin(yaw), -cos(yaw))
+	var r = Vector2(cos(yaw), -sin(yaw))
+	return Vector2(v.dot(r), v.dot(f))
 
 
 func manual_move() -> Array:
@@ -159,12 +271,15 @@ func manual_move() -> Array:
 		v.y += 1
 	if Input.is_key_pressed(KEY_UP):
 		v.y -= 1
-	if v == Vector2.ZERO:
-		return [0.0, 0.0]
+	var sprint = 1.0 if Input.is_key_pressed(KEY_SHIFT) else -1.0
+	var c = controller()
+	if v == Vector2.ZERO or c == null:
+		return [0.0, 0.0, -1.0]
 	var right = camera.flat_right()
 	var forward = camera.flat_forward()
-	var world_dir = (right * v.x - forward * v.y).normalized()
-	return [world_dir.x, world_dir.z]
+	var world_dir3 = (right * v.x - forward * v.y).normalized()
+	var local = local_of(c, Vector2(world_dir3.x, world_dir3.z))
+	return [clamp(local.x, -1.0, 1.0), clamp(local.y, -1.0, 1.0), sprint]
 
 
 func change_speed(step: int) -> void:
@@ -176,7 +291,99 @@ func change_speed(step: int) -> void:
 	hud.show_toast("Simulation speed x%s" % str(SPEEDS[speed_index]))
 
 
+func click_point(screen: Vector2):
+	var origin = camera.project_ray_origin(screen)
+	var dir = camera.project_ray_normal(screen)
+	var y = world.loader.levels[shown_floor]
+	if abs(dir.y) < 0.0001:
+		return null
+	var t = (y - origin.y) / dir.y
+	if t <= 0.0:
+		return null
+	var hit = origin + dir * t
+	return Vector2(hit.x, hit.z)
+
+
+func place_agent(p: Vector2) -> void:
+	if world.training:
+		hud.show_toast("Agents cannot be added while Python is training")
+		return
+	if not world.spawn_point_ok(shown_floor, p):
+		hud.show_toast("Not a walkable spot with a way out on floor %d" % (shown_floor + 1))
+		return
+	var c = world.add_agent(shown_floor, p)
+	if c == null:
+		hud.show_toast("Cannot add more agents (max %d)" % world.MAX_AGENTS)
+		return
+	auto_floor = false
+	select_controller(c)
+	show_floor(shown_floor)
+	hud.show_toast("Agent %d added on floor %d" % [selected + 1, shown_floor + 1])
+
+
+func add_on_every_floor() -> void:
+	if world.training:
+		hud.show_toast("Agents cannot be added while Python is training")
+		return
+	var added = 0
+	for fi in world.nav.usable_floors():
+		var spot = world.random_spawn_on(fi)
+		if spot.is_empty():
+			continue
+		var c = world.add_agent(fi, spot.position)
+		if c == null:
+			break
+		added += 1
+	show_floor(shown_floor)
+	hud.show_toast("Added %d agents, one per floor" % added)
+
+
+func remove_selected() -> void:
+	if world.training:
+		hud.show_toast("Agents cannot be removed while Python is training")
+		return
+	var c = controller()
+	if c == null:
+		return
+	var number = selected + 1
+	world.remove_agent(c)
+	tints.erase(c)
+	if world.controllers.is_empty():
+		hud.show_toast("Agent %d removed, no agents left (A + click to add)" % number)
+		return
+	select(min(selected, world.controllers.size() - 1))
+	hud.show_toast("Agent %d removed" % number)
+
+
+func pick_agent(p: Vector2) -> bool:
+	var best = null
+	var best_distance = PICK_RADIUS
+	for c in world.controllers:
+		if not agent_shown(c):
+			continue
+		var d = c.agent.plane_position().distance_to(p)
+		if d < best_distance:
+			best = c
+			best_distance = d
+	if best == null:
+		return false
+	select_controller(best)
+	hud.show_toast("Agent %d" % (selected + 1))
+	return true
+
+
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if world == null or world.nav == null or camera == null:
+			return
+		var p = click_point(event.position)
+		if p == null:
+			return
+		if placing:
+			place_agent(p)
+		else:
+			pick_agent(p)
+		return
 	if not event is InputEventKey or not event.pressed or event.echo:
 		return
 	if world == null or world.nav == null:
@@ -186,24 +393,28 @@ func _unhandled_input(event: InputEvent) -> void:
 	var key = event.keycode
 	if key >= KEY_1 and key <= KEY_9:
 		if key - KEY_1 < world.loader.levels.size():
-			auto_floor = false
-			show_floor(key - KEY_1)
-			hud.show_toast("Showing floor %d" % (shown_floor + 1))
+			goto_floor(key - KEY_1)
 		return
 	match key:
 		KEY_0:
-			auto_floor = true
-			select(selected)
-			hud.show_toast("Floor follows the agent")
+			enable_auto_floor()
 		KEY_PAGEUP:
-			auto_floor = false
-			show_floor(shown_floor + 1)
+			step_floor(1)
 		KEY_PAGEDOWN:
-			auto_floor = false
-			show_floor(shown_floor - 1)
+			step_floor(-1)
 		KEY_TAB, KEY_N:
 			select(selected + (-1 if event.shift_pressed else 1))
 			hud.show_toast("Agent %d" % (selected + 1))
+		KEY_A:
+			if camera.orbiting:
+				return
+			if event.shift_pressed:
+				add_on_every_floor()
+			else:
+				placing = not placing
+				hud.show_toast("Placement mode on: left click on floor %d" % (shown_floor + 1) if placing else "Placement mode off")
+		KEY_DELETE, KEY_X:
+			remove_selected()
 		KEY_H:
 			hud.toggle_all()
 		KEY_F1, KEY_SLASH, KEY_QUESTION:
@@ -239,19 +450,31 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_T:
 			hud.show_toast("Top-down view" if camera.toggle_top_down() else "Perspective view")
 		KEY_F:
-			camera.follow(controller().agent)
-			hud.show_toast("Following agent %d" % (selected + 1))
+			if controller():
+				camera.follow(controller().agent)
+				hud.show_toast("Following agent %d" % (selected + 1))
 		KEY_R:
 			camera.set_home(world.loader.area(), world.loader.levels[shown_floor])
 			camera.reset_view()
 			hud.show_toast("View reset")
 		KEY_ESCAPE:
-			if not world.training:
+			if placing:
+				placing = false
+				hud.show_toast("Placement mode off")
+			elif not world.training:
 				world.back_to_editor()
 
 
 func _process(delta: float) -> void:
-	if world == null or world.nav == null or world.controllers.is_empty():
+	if world == null or world.nav == null:
+		return
+	if world.controllers.is_empty():
+		refresh_left -= delta / max(Engine.time_scale, 0.01)
+		if refresh_left <= 0.0:
+			refresh_left = REFRESH_SECONDS
+			overlay.refresh(null)
+			hud.set_stats(empty_text())
+			hud.set_stamina(0.0, "", Color.WHITE, false)
 		return
 	if world.drill and world.drill_serial != seen_drill:
 		seen_drill = world.drill_serial
@@ -268,10 +491,12 @@ func _process(delta: float) -> void:
 		show_floor(view_floor(c))
 	for other in world.controllers:
 		paint_agent(other)
-	if overlay.show_rays and not world.training:
+	if overlay.show_rays and not world.training and not c.dormant:
 		c.ray_observation()
 	overlay.refresh(c if agent_shown(c) else null)
 	hud.set_stats(stats_text(c))
+	hud.set_stamina(c.agent.stamina, "Agent %d  %s  %.2f m/s" % [selected + 1, gait_text(c), c.agent.current_speed()],
+		stamina_color(c), not c.dormant and not c.retired)
 
 
 func on_drill_closed(report: Dictionary) -> void:
@@ -284,9 +509,11 @@ func on_drill_closed(report: Dictionary) -> void:
 func paint_agent(c) -> void:
 	var body = c.agent
 	body.visible = agent_shown(c)
-	if body.body_material == null:
+	var color = state_color(c)
+	if tints.get(c, Color(-1, -1, -1)) == color:
 		return
-	body.body_material.albedo_color = state_color(c)
+	tints[c] = color
+	body.set_tint(color)
 
 
 func state_color(c) -> Color:
@@ -294,9 +521,94 @@ func state_color(c) -> Color:
 		return COLOR_EVACUATED
 	if c.agent.fallen:
 		return COLOR_STUMBLED
+	if c.agent.exhausted:
+		return COLOR_EXHAUSTED
+	if c.agent.sprinting:
+		return COLOR_SPRINTING
 	if c.agent.slow:
 		return COLOR_SLOW
 	return COLOR_MOVING
+
+
+func stamina_color(c) -> Color:
+	if c.agent.exhausted:
+		return COLOR_EXHAUSTED
+	if c.agent.sprinting:
+		return COLOR_SPRINTING
+	return COLOR_MOVING
+
+
+func stamina_bar(value: float) -> String:
+	var filled = clampi(roundi(value * STAMINA_BAR), 0, STAMINA_BAR)
+	return "[" + "=".repeat(filled) + ".".repeat(STAMINA_BAR - filled) + "]"
+
+
+func gait_text(c) -> String:
+	var body = c.agent
+	if c.dormant:
+		return "dormant"
+	if body.fallen:
+		return "FALLEN, up in %.1f s" % body.recovery_left
+	if body.exhausted:
+		return "exhausted"
+	if body.sprinting:
+		return "running"
+	if body.current_speed() > 0.25:
+		return "walking"
+	return "standing"
+
+
+func floors_text() -> String:
+	var counts = world.agents_per_floor()
+	var parts = []
+	for i in world.nav.floors.size():
+		var n = int(counts.get(i, 0))
+		if n > 0:
+			parts.append("F%d:%d" % [i + 1, n])
+	var header = "Floors (stairs %d):" % world.stair_agents.size()
+	if parts.is_empty():
+		return header + " none"
+	if parts.size() <= 6:
+		return header + " " + " ".join(parts)
+	var lines = [header]
+	var row = []
+	for p in parts:
+		row.append(p)
+		if row.size() >= 6:
+			lines.append("  " + " ".join(row))
+			row = []
+	if not row.is_empty():
+		lines.append("  " + " ".join(row))
+	return "\n".join(lines)
+
+
+func placement_text() -> String:
+	return "Place %s  F%d  agents %d/%d" % ["ON (click)" if placing else "off (A)", shown_floor + 1,
+		world.controllers.size(), world.MAX_AGENTS]
+
+
+func building_text() -> String:
+	return "Bldg %s  rot %d%s  b%d" % [world.building_path.get_file(), roundi(world.building_rotation),
+		" mir" if world.building_mirror else "", world.builds]
+
+
+func view_floor_text() -> String:
+	return "View floor %d/%d (%s)" % [shown_floor + 1, world.loader.levels.size(), "auto" if auto_floor else "manual"]
+
+
+func empty_text() -> String:
+	var lines = ["EVAC AGENT  driver: %s" % world.driver_name(), building_text(), view_floor_text(),
+		"No agents. A+click add, Shift+A all floors.", placement_text()]
+	return "\n".join(lines)
+
+
+func body_text(c) -> Array:
+	var body = c.agent
+	var lines = []
+	lines.append("Stam %s %s" % [stamina_bar(body.stamina), c.stamina_text()])
+	lines.append("Gait %s  %.2f m/s (w %.2f%s)" % [gait_text(c), body.current_speed(), body.walk_speed,
+		" slow" if body.slow else ""])
+	return lines
 
 
 func stats_text(c) -> String:
@@ -304,39 +616,44 @@ func stats_text(c) -> String:
 		return drill_stats_text(c)
 	var lines = []
 	var f = c.nav_floor
-	lines.append("EVACUATION AGENT    driver: %s" % world.driver_name())
-	lines.append("Agent %d/%d    %s (showing %d%s)" % [selected + 1, world.controllers.size(), floor_text(c),
-		shown_floor + 1, ", auto" if auto_floor else ""])
+	lines.append("EVAC AGENT  driver: %s" % world.driver_name())
+	lines.append(building_text())
+	lines.append("Agent %d/%d  %s%s" % [selected + 1, world.controllers.size(), floor_text(c),
+		"  DORMANT" if c.dormant else ""])
+	lines.append(view_floor_text())
+	lines.append(floors_text())
+	lines.append(placement_text())
 	if world.nav.multifloor:
-		lines.append("Multi floor: started on floor %d, floors descended %d" % [c.start_floor + 1, c.floors_descended])
-	lines.append("Knowledge: %s%s" % [c.knowledge_name(), "    EXIT IN SIGHT" if c.sees_exit() else ""])
-	var body = c.agent
-	var mps = body.max_speed * body.NOMINAL_MPS / body.SPEED
-	var state = "FALLEN, up in %.1f s" % body.recovery_left if body.fallen else "walking"
-	lines.append("Speed %.2f m/s%s    %s    stumbles %d    neighbours seen %d" % [mps, " (slow)" if body.slow else "", state,
-		c.stumbles, c.visible_neighbors.size()])
-	lines.append("Episode %d    step %d/%d    time left %d%%" % [c.episode, c.decision_steps, c.max_steps,
-		roundi(100.0 * (1.0 - float(c.decision_steps) / c.max_steps))])
+		lines.append("Start F%d  descended %d" % [c.start_floor + 1, c.floors_descended])
+	lines.append("Know: %s%s" % [c.knowledge_name(), "  EXIT IN SIGHT" if not c.dormant and c.sees_exit() else ""])
+	lines.append_array(body_text(c))
+	lines.append("Stumbles %d  neighbors %d" % [c.stumbles, c.visible_neighbors.size()])
+	lines.append("Ep %d  step %d/%d  left %d%%" % [c.episode, c.decision_steps, c.max_steps,
+		roundi(100.0 * (1.0 - float(c.decision_steps) / max(c.max_steps, 1)))])
 	var room = c.current_room
-	lines.append("Exit (%s): %.1f m along the route    room %s    %s" % [f.exit_rule, c.previous_distance,
-		str(room % 100000) if room >= 0 else "-", "IN DOORWAY" if c.current_door >= 0 else ""])
-	lines.append("Episode reward %+.2f" % c.rewards.total())
-	lines.append("  term            value   fired")
+	if f != null:
+		lines.append("Exit(%s) %.1fm  rm %s%s" % [f.exit_rule, c.previous_distance,
+			str(room % 100000) if room >= 0 else "-", " DOOR" if c.current_door >= 0 else ""])
+		if not f.blocked_exits.is_empty():
+			lines.append("Blocked exits: %d" % f.blocked_exits.size())
+	lines.append("Reward %+.2f" % c.rewards.total())
 	for term in Rewards.WEIGHTS:
-		var value = c.rewards.episode_terms[term]
-		var count = c.rewards.episode_counts[term]
+		var value = c.rewards.episode_terms.get(term, 0.0)
+		var count = c.rewards.episode_counts.get(term, 0)
+		if count == 0 and abs(value) < 0.0001:
+			continue
 		var marker = "*" if count > 0 and term in Rewards.EVENT_TERMS else " "
-		lines.append(" %s%-14s %+7.2f   %5d   (w %+.2f)" % [marker, term, value, count, Rewards.WEIGHTS[term]])
+		lines.append("%s%-12s %+6.2f x%d" % [marker, term, value, count])
 	if not c.rewards.recent_events.is_empty():
-		lines.append("Recent events: " + ", ".join(c.rewards.recent_events.slice(0, 3)))
+		lines.append("Events: " + ", ".join(c.rewards.recent_events.slice(0, 3)))
 	if c.last_result != "":
-		lines.append("Last episode: %s  %+.2f in %d steps" % [c.last_result, c.last_episode_reward, c.last_episode_steps])
-	lines.append("Agent success: %d%% of last %d    total %d/%d exits" % [roundi(100 * c.success_rate()), c.history.size(),
+		lines.append("Last: %s %+.2f (%d steps)" % [c.last_result, c.last_episode_reward, c.last_episode_steps])
+	lines.append("Success %d%%/%d  exits %d/%d" % [roundi(100 * c.success_rate()), c.history.size(),
 		c.successes, c.episodes_done])
-	lines.append("Curriculum: %s    success %d%% (window)" % [world.curriculum.describe(), roundi(100 * world.curriculum.success_rate())])
+	lines.append("Curr: %s (%d%%)" % [world.curriculum.describe(), roundi(100 * world.curriculum.success_rate())])
 	var speed = "x%s" % str(snapped(Engine.time_scale, 0.01))
-	lines.append("Sim speed %s %s    %s" % [speed, "(set by Python)" if world.training else "(+/-)",
-		"PAUSED" if get_tree().paused and not world.training else ""])
+	lines.append("Sim %s %s%s" % [speed, "(Python)" if world.training else "(+/-)",
+		"  PAUSED" if get_tree().paused and not world.training else ""])
 	return "\n".join(lines)
 
 
@@ -345,37 +662,41 @@ func drill_stats_text(c) -> String:
 	var lines = []
 	var ended = str(report["ended"])
 	if ended == "all_out":
-		lines.append("DRILL COMPLETE    everyone out")
+		lines.append("DRILL COMPLETE  everyone out")
 	elif ended == "time_limit":
-		lines.append("DRILL COMPLETE    time limit")
+		lines.append("DRILL COMPLETE  time limit")
 	else:
-		lines.append("DRILL    running    %s" % world.driver_name())
-	lines.append("Time %6.2f / %6.2f s    out %d/%d (%.1f%%)" % [report["sim_time_s"], report["time_limit_s"],
+		lines.append("DRILL  %s" % world.driver_name())
+	lines.append(building_text())
+	lines.append("Time %5.1f/%5.1fs  out %d/%d (%.1f%%)" % [report["sim_time_s"], report["time_limit_s"],
 		report["evacuated"], report["agents"], report["evacuated_pct"]])
-	lines.append("Stumbles %d    collisions %d" % [report["stumbles"], report["collisions"]])
+	lines.append("Stumbles %d  collisions %d" % [report["stumbles"], report["collisions"]])
 	var ind = report["individual_s"]
 	if int(ind["count"]) > 0:
-		lines.append("Exit times  avg %.2f  med %.2f  max %.2f s" % [ind["mean"], ind["median"], ind["max"]])
+		lines.append("Exits avg %.1f med %.1f max %.1fs" % [ind["mean"], ind["median"], ind["max"]])
 	else:
-		lines.append("Exit times  none yet")
-	lines.append("")
-	lines.append("Start floor  out")
+		lines.append("Exits none yet")
+	lines.append(view_floor_text())
+	lines.append(floors_text())
+	lines.append(placement_text())
+	lines.append("Start floor (out/tot):")
+	var frow = []
 	for row in report["per_floor"]:
-		lines.append("  %-10d %d/%d" % [int(row["floor"]), int(row["evacuated"]), int(row["spawned"])])
-	lines.append("")
+		frow.append("F%-2d %d/%d" % [int(row["floor"]), int(row["evacuated"]), int(row["spawned"])])
+		if frow.size() >= 3:
+			lines.append("  " + "  ".join(frow))
+			frow = []
+	if not frow.is_empty():
+		lines.append("  " + "  ".join(frow))
 	lines.append("Knowledge      out")
 	for name in ["familiar", "partial", "unfamiliar"]:
 		lines.append(group_line(name, report["by_knowledge"][name]))
-	lines.append("")
 	lines.append("Speed          out")
 	for name in ["normal", "slow"]:
 		lines.append(group_line(name, report["by_speed"][name]))
-	lines.append("")
-	var body = c.agent
-	var mps = body.max_speed * body.NOMINAL_MPS / body.SPEED
-	var state = agent_state_name(c)
-	lines.append("Agent %d/%d  %s  %s  %.2f m/s  %s  stumbles %d" % [selected + 1, world.controllers.size(),
-		floor_text(c), c.knowledge_name(), mps, state, c.stumbles])
+	lines.append("Agent %d/%d %s %s %s" % [selected + 1, world.controllers.size(),
+		floor_text(c), c.knowledge_name(), agent_state_name(c)])
+	lines.append_array(body_text(c))
 	var speed = "x%s" % str(snapped(Engine.time_scale, 0.01))
 	lines.append("Sim %s %s%s" % [speed, "(Python)" if world.training else "(+/-)",
 		"  PAUSED" if get_tree().paused and not world.training else ""])
@@ -452,6 +773,10 @@ func agent_state_name(c) -> String:
 		return c.last_result if c.last_result != "" else "out"
 	if c.agent.fallen:
 		return "stumbled"
+	if c.agent.exhausted:
+		return "exhausted"
+	if c.agent.sprinting:
+		return "running"
 	if c.agent.slow:
 		return "slow"
 	return "moving"

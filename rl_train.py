@@ -1,144 +1,336 @@
 import argparse
-import json
 import os
+import subprocess
 import time
 from collections import deque
 
+import numpy as np
 import torch
 from godot_rl.core.godot_env import GodotEnv
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import BaseCallback, CallbackList, CheckpointCallback
-from stable_baselines3.common.vec_env import VecMonitor
+from torch.utils.tensorboard import SummaryWriter
+
+from rl_arch import (
+    ACTION_SIZE,
+    CRITIC_SIZE,
+    HIDDEN,
+    OBS_SIZE,
+    EvacActorCritic,
+    export_actor_json,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(HERE, "godot_env.x86_64")
 DESKTOP = os.path.expanduser("~/Desktop")
-DEFAULT_SAVE = os.path.join(DESKTOP, "trained_agent_v4.zip")
-DEFAULT_CHECKPOINTS = os.path.join(DESKTOP, "rl_checkpoints_v4")
-LOG_DIR = os.path.join(DESKTOP, "logs")
+DEFAULT_SAVE = os.path.join(DESKTOP, "trained_agent_v5.pt")
+DEFAULT_CHECKPOINTS = os.path.join(DESKTOP, "rl_checkpoints_v5")
+LOG_DIR = os.path.join(DESKTOP, "logs", "evac_v5")
 LEGACY_MODELS = {os.path.realpath(os.path.join(DESKTOP, name)) for name in (
-    "trained_agent_building.zip", "trained_agent.zip", "trained_agent_v2.zip", "trained_agent_v2_backup_20261206.zip",
-    "trained_agent_v3.zip")}
+    "trained_agent_building.zip", "trained_agent.zip", "trained_agent_v2.zip",
+    "trained_agent_v2_backup_20261206.zip", "trained_agent_v3.zip", "trained_agent_v4.zip")}
 MAX_AGENTS = 64
 UNLIMITED_STEPS = 1_000_000_000
 KNOWLEDGE_LEVELS = ("familiar", "partial", "unfamiliar")
-
-parser = argparse.ArgumentParser()
-parser.add_argument("--save", default=DEFAULT_SAVE)
-parser.add_argument("--building", default=None)
-parser.add_argument("--multifloor", choices=("auto", "0", "1"), default="auto")
-parser.add_argument("--overwrite", action="store_true")
-parser.add_argument("--resume", default=None)
-parser.add_argument("--fresh", action="store_true")
-parser.add_argument("--steps", type=int, default=5_000_000)
-parser.add_argument("--minutes", type=float, default=None)
-parser.add_argument("--envs", type=int, default=16)
-parser.add_argument("--agents", type=int, default=24)
-parser.add_argument("--watch", type=int, default=1)
-parser.add_argument("--floor", type=int, default=0)
-parser.add_argument("--speedup", type=float, default=40)
-parser.add_argument("--port", type=int, default=GodotEnv.DEFAULT_PORT)
-parser.add_argument("--checkpoint-dir", default=DEFAULT_CHECKPOINTS)
-parser.add_argument("--episode-steps", type=int, default=400)
-parser.add_argument("--no-curriculum", action="store_true")
-parser.add_argument("--n-steps", type=int, default=128)
-parser.add_argument("--batch-size", type=int, default=4096)
-parser.add_argument("--learning-rate", type=float, default=3e-4)
-parser.add_argument("--device", default="auto")
-args = parser.parse_args()
-if not 1 <= args.agents <= MAX_AGENTS:
-    parser.error(f"--agents must be between 1 and {MAX_AGENTS}")
-args.save = os.path.abspath(os.path.expanduser(args.save))
-args.checkpoint_dir = os.path.abspath(os.path.expanduser(args.checkpoint_dir))
-if args.resume:
-    args.resume = os.path.abspath(os.path.expanduser(args.resume))
+GAMMA = 0.99
+GAE_LAMBDA = 0.95
+CLIP = 0.2
+ENT_COEF = 0.003
+VALUE_COEF = 0.5
+GRAD_CLIP = 0.5
+EPOCHS = 4
+CHECKPOINT_EVERY = 200_000
+REPORT_EVERY = 20_000
 
 
 def godot_building(path):
-    if path is None or path.startswith("res://"):
+    if path is None or str(path).startswith("res://"):
         return path
     return os.path.abspath(os.path.expanduser(path))
 
 
-def checkpoint_prefix():
-    if args.save == os.path.abspath(DEFAULT_SAVE):
-        return "evac_v4"
-    return "evac_" + os.path.splitext(os.path.basename(args.save))[0]
+def godot_text(value):
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
 
 
-def is_legacy(path):
-    return path is not None and os.path.realpath(os.path.expanduser(path)) in LEGACY_MODELS
+class KwargsGodotEnv(GodotEnv):
+    def __init__(self, env_path=None, port=GodotEnv.DEFAULT_PORT, show_window=False, seed=0,
+                 framerate=None, action_repeat=None, speedup=None, convert_action_space=False,
+                 extra_args=None):
+        self._extra_args = {}
+        for key, value in dict(extra_args or {}).items():
+            text = godot_text(value)
+            if " " in text:
+                raise ValueError(f"Godot arg {key} contains a space")
+            self._extra_args[key] = text
+        self._closed = False
+        try:
+            super().__init__(
+                env_path=env_path,
+                port=port,
+                show_window=show_window,
+                seed=seed,
+                framerate=framerate,
+                action_repeat=action_repeat,
+                speedup=speedup,
+                convert_action_space=convert_action_space,
+            )
+        except Exception:
+            self._kill_proc()
+            raise
+
+    def _launch_env(self, env_path, port, show_window, framerate, seed, action_repeat, speedup):
+        launch_cmd = [env_path, f"--port={port}", f"--env_seed={seed}"]
+        if show_window is False:
+            launch_cmd.append("--disable-render-loop")
+            launch_cmd.append("--headless")
+        if framerate is not None:
+            launch_cmd.append("--fixed-fps")
+            launch_cmd.append(godot_text(framerate))
+        if action_repeat is not None:
+            launch_cmd.append(f"--action_repeat={action_repeat}")
+        if speedup is not None:
+            launch_cmd.append(f"--speedup={godot_text(speedup)}")
+        for key, value in self._extra_args.items():
+            launch_cmd.append(f"--{key}={value}")
+        self.proc = subprocess.Popen(launch_cmd, start_new_session=True)
+
+    def step_recv(self):
+        response = self._get_json_dict()
+        response["obs"] = self._process_obs(response["obs"])
+        n = len(response["done"])
+        info = response.get("info")
+        if not isinstance(info, list) or len(info) != n:
+            info = [{} for _ in range(n)]
+        done = np.array(response["done"]).tolist()
+        return response["obs"], response["reward"], done, list(done), info
+
+    def _kill_proc(self):
+        proc = getattr(self, "proc", None)
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            super().close()
+        except Exception as exc:
+            print(f"close message failed: {exc}")
+        proc = getattr(self, "proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                self._kill_proc()
 
 
-def policy_json_path(zip_path):
-    root, _ = os.path.splitext(zip_path)
-    return root + ".json"
+class EvacVecEnv(StableBaselinesGodotEnv):
+    def __init__(self, env_path, n_parallel=1, seed=0, port=None, show_window=False,
+                 speedup=None, action_repeat=None, framerate=None, watch=0, extra_args=None):
+        if env_path is None and n_parallel > 1:
+            raise ValueError("n_parallel > 1 needs a game executable")
+        if port is None:
+            port = GodotEnv.DEFAULT_PORT
+        self.envs = []
+        self.n_parallel = n_parallel
+        self.results = None
+        try:
+            for index in range(n_parallel):
+                self.envs.append(KwargsGodotEnv(
+                    env_path=env_path,
+                    port=port + index,
+                    show_window=show_window or index < watch,
+                    seed=seed + index,
+                    framerate=framerate,
+                    action_repeat=action_repeat,
+                    speedup=speedup,
+                    convert_action_space=True,
+                    extra_args=extra_args,
+                ))
+            self._check_valid_action_space()
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        for env in list(getattr(self, "envs", [])):
+            try:
+                env.close()
+            except KeyboardInterrupt:
+                env._kill_proc()
+            except Exception as exc:
+                print(f"error closing env: {exc}")
+                env._kill_proc()
 
 
-def export_policy(model, path):
-    layers = []
-    for module in list(model.policy.mlp_extractor.policy_net) + [model.policy.action_net]:
-        if isinstance(module, torch.nn.Linear):
-            layers.append({
-                "weight": module.weight.detach().cpu().tolist(),
-                "bias": module.bias.detach().cpu().tolist(),
-                "activation": "",
-            })
-        elif isinstance(module, torch.nn.Tanh):
-            layers[-1]["activation"] = "tanh"
-        elif isinstance(module, torch.nn.ReLU):
-            layers[-1]["activation"] = "relu"
-    obs_size = int(model.observation_space["obs"].shape[0])
-    with open(path, "w") as f:
-        json.dump({"obs_size": obs_size, "action_size": int(model.action_space.shape[0]), "layers": layers}, f)
+def obs_to_tensors(obs_dict, device):
+    if "obs" not in obs_dict or "critic" not in obs_dict:
+        raise RuntimeError("Godot observation dict must contain obs and critic")
+    obs = torch.as_tensor(np.asarray(obs_dict["obs"], dtype=np.float32), device=device)
+    critic = torch.as_tensor(np.asarray(obs_dict["critic"], dtype=np.float32), device=device)
+    if obs.ndim == 1:
+        obs = obs.unsqueeze(0)
+        critic = critic.unsqueeze(0)
+    return obs, critic
 
 
-class TimeLimitCallback(BaseCallback):
-    def __init__(self, minutes):
-        super().__init__()
-        self.limit = minutes * 60.0
-        self.start = None
-
-    def _on_training_start(self):
-        self.start = time.monotonic()
-
-    def _on_step(self):
-        if time.monotonic() - self.start >= self.limit:
-            print(f"Time limit of {self.limit / 60.0:.1f} minutes reached, stopping.")
-            return False
-        return True
+def masked_mean(values, mask):
+    denom = mask.sum().clamp(min=1.0)
+    return (values * mask).sum() / denom
 
 
-class EvacuationStatsCallback(BaseCallback):
-    def __init__(self, report_every=20_000):
-        super().__init__()
+def pack_time(tensor, seq_len):
+    time, envs = tensor.shape[:2]
+    chunks = int(time / seq_len)
+    tail = tensor.shape[2:]
+    trimmed = tensor[:chunks * seq_len]
+    viewed = trimmed.reshape(chunks, seq_len, envs, *tail)
+    perm_dims = (0, 2, 1, *range(3, viewed.ndim))
+    packed = viewed.permute(*perm_dims).contiguous()
+    return packed.reshape(chunks * envs, seq_len, *tail)
+
+
+def pack_hidden(hidden_list):
+    stacked = torch.stack(hidden_list, dim=0)
+    return stacked.reshape(-1, stacked.shape[-1])
+
+
+def normalize_advantages(advantages, active):
+    out = advantages.clone()
+    if int(active.sum().item()) > 1:
+        chosen = advantages[active]
+        centered = (chosen - chosen.mean()) / (chosen.std(unbiased=False) + 1e-8)
+        out = out.clone()
+        out[active] = centered
+    return torch.where(active, out, torch.zeros_like(out))
+
+
+def compute_gae(rewards, values, dones, last_value):
+    steps, envs = rewards.shape
+    advantages = torch.zeros_like(rewards)
+    running = torch.zeros(envs, device=rewards.device, dtype=rewards.dtype)
+    for t in range(steps - 1, -1, -1):
+        next_value = last_value if t == steps - 1 else values[t + 1]
+        alive = 1.0 - dones[t]
+        delta = rewards[t] + GAMMA * next_value * alive - values[t]
+        running = delta + GAMMA * GAE_LAMBDA * alive * running
+        advantages[t] = running
+    return advantages, advantages + values
+
+
+def ppo_update(model, optimizer, obs, critic, actions, old_logp, old_values, returns, advantages, dones,
+               h_actor, h_critic, clip=CLIP, ent_coef=ENT_COEF, value_coef=VALUE_COEF, epochs=EPOCHS,
+               minibatch_size=32, grad_clip=GRAD_CLIP):
+    active = (critic[..., 0] > 0.5).to(dtype=obs.dtype)
+    n_seq = obs.shape[0]
+    mb = max(1, min(int(minibatch_size), n_seq))
+    totals = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "approx_kl": 0.0, "clip_fraction": 0.0}
+    ev = explained_variance(returns, old_values, active)
+    updates = 0
+    for _epoch in range(epochs):
+        order = torch.randperm(n_seq, device=obs.device)
+        for start in range(0, n_seq, mb):
+            idx = order[start:start + mb]
+            mb_active = active[idx]
+            if float(mb_active.sum().item()) == 0.0:
+                continue
+            mean, _h = model.actor_sequence(obs[idx], h_actor[idx], dones[idx])
+            value, _hc = model.critic_sequence(obs[idx], critic[idx], h_critic[idx], dones[idx])
+            dist = model.action_dist(mean)
+            logp = dist.log_prob(actions[idx]).sum(-1)
+            entropy = dist.entropy().sum(-1)
+            log_ratio = (logp - old_logp[idx]).clamp(-20.0, 20.0)
+            ratio = log_ratio.exp()
+            adv = advantages[idx]
+            surr1 = ratio * adv
+            surr2 = ratio.clamp(1.0 - clip, 1.0 + clip) * adv
+            policy_loss = masked_mean(-torch.min(surr1, surr2), mb_active)
+            v_old = old_values[idx]
+            v_clip = v_old + (value - v_old).clamp(-clip, clip)
+            v_unclipped = (value - returns[idx]).pow(2)
+            v_clipped = (v_clip - returns[idx]).pow(2)
+            value_loss = value_coef * masked_mean(torch.max(v_unclipped, v_clipped), mb_active)
+            entropy_mean = masked_mean(entropy, mb_active)
+            loss = policy_loss + value_loss - ent_coef * entropy_mean
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            finite = True
+            for param in model.parameters():
+                if param.grad is not None and not torch.isfinite(param.grad).all():
+                    finite = False
+                    break
+            if not finite:
+                optimizer.zero_grad(set_to_none=True)
+                print("skipped a minibatch with a non-finite gradient", flush=True)
+                continue
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+            totals["policy_loss"] += float(policy_loss.detach().item())
+            totals["value_loss"] += float(value_loss.detach().item())
+            totals["entropy"] += float(entropy_mean.detach().item())
+            totals["approx_kl"] += float(masked_mean(old_logp[idx] - logp.detach(), mb_active).item())
+            clip_hit = (ratio.detach() - 1.0).abs() > clip
+            totals["clip_fraction"] += float(masked_mean(clip_hit.to(dtype=obs.dtype), mb_active).item())
+            updates += 1
+    if updates == 0:
+        totals["explained_variance"] = ev
+        return totals
+    averaged = {key: value / updates for key, value in totals.items()}
+    averaged["explained_variance"] = ev
+    return averaged
+
+
+def explained_variance(returns, values, active):
+    keep = active > 0.5
+    if int(keep.sum().item()) < 2:
+        return 0.0
+    y = returns[keep]
+    err = (returns - values)[keep]
+    var_y = torch.var(y, unbiased=False)
+    if float(var_y) <= 1e-8:
+        return 0.0
+    return float((1.0 - torch.var(err, unbiased=False) / (var_y + 1e-8)).item())
+
+
+class EvacStats:
+    def __init__(self):
         self.results = deque(maxlen=500)
         self.stumbles = deque(maxlen=500)
         self.knowledge_results = {level: deque(maxlen=500) for level in KNOWLEDGE_LEVELS}
-        self.report_every = report_every
-        self.next_report = report_every
-        self.episodes = 0
-        self.exits = 0
-        self.started = None
-        self.start_steps = 0
         self.descents = deque(maxlen=500)
         self.upper_results = deque(maxlen=500)
+        self.episodes = 0
+        self.exits = 0
+        self.reshuffles = 0
         self.multifloor = False
+        self.active_fraction = 0.0
+        self.active_count = 0
+        self.slot_count = 0
+        self.last_infos = []
 
-    def _on_training_start(self):
-        self.started = time.monotonic()
-        self.start_steps = self.num_timesteps
-
-    def _on_step(self):
-        infos = self.locals.get("infos", [])
-        dones = self.locals.get("dones", [])
-        if not self.multifloor and infos:
-            self.multifloor = any(i.get("multifloor") for i in infos)
-        for done, info in zip(dones, infos):
-            if not done:
+    def note_step(self, infos, dones, active):
+        self.last_infos = infos
+        self.slot_count = len(active)
+        self.active_count = int(np.sum(active))
+        self.active_fraction = float(np.mean(active)) if len(active) else 0.0
+        if infos and any(info.get("multifloor") for info in infos):
+            self.multifloor = True
+        for index, done in enumerate(dones):
+            if not done or not active[index]:
                 continue
-            result = info.get("last_result", "")
+            info = infos[index] if index < len(infos) and infos[index] else {}
+            result = str(info.get("last_result", ""))
+            if result == "reshuffle":
+                self.reshuffles += 1
+                continue
             self.episodes += 1
             self.exits += result == "exit"
             self.results.append(result)
@@ -148,133 +340,419 @@ class EvacuationStatsCallback(BaseCallback):
                 self.knowledge_results[knowledge].append(result == "exit")
             self.multifloor = self.multifloor or bool(info.get("multifloor", False))
             self.descents.append(float(info.get("floors_descended", 0)))
-            if int(info.get("start_floor", 1)) > 1:
+            if int(info.get("start_floor", 1) or 1) > 1:
                 self.upper_results.append(result == "exit")
+
+    def log(self, writer, timesteps):
         if self.results:
             for outcome in ("exit", "timeout", "off_floor"):
-                self.logger.record(f"evac/{outcome}_rate", sum(r == outcome for r in self.results) / len(self.results))
+                writer.add_scalar(
+                    f"evac/{outcome}_rate",
+                    sum(item == outcome for item in self.results) / len(self.results),
+                    timesteps,
+                )
         for level in KNOWLEDGE_LEVELS:
             recent = self.knowledge_results[level]
             if recent:
-                self.logger.record(f"evac/exit_rate_{level}", sum(recent) / len(recent))
+                writer.add_scalar(f"evac/exit_rate_{level}", sum(recent) / len(recent), timesteps)
         if self.stumbles:
-            self.logger.record("evac/stumbles_per_episode", sum(self.stumbles) / len(self.stumbles))
+            writer.add_scalar("evac/stumbles_per_episode", sum(self.stumbles) / len(self.stumbles), timesteps)
         if self.descents:
-            self.logger.record("evac/floors_descended_per_episode", sum(self.descents) / len(self.descents))
+            writer.add_scalar("evac/floors_descended_per_episode", sum(self.descents) / len(self.descents), timesteps)
         if self.upper_results:
-            self.logger.record("evac/exit_rate_upper_start", sum(self.upper_results) / len(self.upper_results))
-        if infos:
-            self.logger.record("evac/curriculum_level", sum(i.get("curriculum_level", 0) for i in infos) / len(infos))
-        if self.num_timesteps >= self.next_report:
-            self.next_report += self.report_every
-            rate = sum(r == "exit" for r in self.results) / max(len(self.results), 1)
-            stumble_avg = sum(self.stumbles) / max(len(self.stumbles), 1)
-            by_knowledge = " ".join(
-                f"{level[:3]} {sum(self.knowledge_results[level]) / len(self.knowledge_results[level]):.0%}"
-                if self.knowledge_results[level] else f"{level[:3]} -"
-                for level in KNOWLEDGE_LEVELS
+            writer.add_scalar(
+                "evac/exit_rate_upper_start",
+                sum(self.upper_results) / len(self.upper_results),
+                timesteps,
             )
-            levels = [i.get("curriculum_level", 0) for i in infos]
-            top = infos[0].get("curriculum_max", 0) if infos else 0
-            elapsed = max(time.monotonic() - self.started, 1e-6)
-            sps = (self.num_timesteps - self.start_steps) / elapsed
-            floors = ""
-            if self.multifloor:
-                descent_avg = sum(self.descents) / max(len(self.descents), 1)
-                upper = (f"{sum(self.upper_results) / len(self.upper_results):.0%} of {len(self.upper_results)}"
-                         if self.upper_results else "-")
-                riders = sum(1 for i in infos if i.get("on_stair"))
-                total = sum(int(i.get("total_descended", 0)) for i in infos)
-                floors = (f"  floors_descended/ep {descent_avg:.2f}  floors_descended_total {total}  "
-                          f"upper-floor-start exits {upper}  on stairs now {riders}")
-            print(f"[evac] steps {self.num_timesteps}  episodes {self.episodes}  exits {self.exits}  "
-                  f"recent success {rate:.0%} ({by_knowledge})  stumbles/ep {stumble_avg:.2f}  "
-                  f"curriculum {min(levels, default=0)}-{max(levels, default=0)}/{top}  {sps:.0f} steps/s{floors}", flush=True)
-        return True
+        writer.add_scalar("evac/active_fraction", self.active_fraction, timesteps)
+        infos = self.last_infos
+        if infos:
+            writer.add_scalar(
+                "evac/curriculum_level",
+                sum(info.get("curriculum_level", 0) for info in infos) / len(infos),
+                timesteps,
+            )
+
+    def line(self, timesteps, started, start_steps):
+        rate = sum(item == "exit" for item in self.results) / max(len(self.results), 1)
+        stumble_avg = sum(self.stumbles) / max(len(self.stumbles), 1)
+        by_knowledge = " ".join(
+            f"{level[:3]} {sum(self.knowledge_results[level]) / len(self.knowledge_results[level]):.0%}"
+            if self.knowledge_results[level] else f"{level[:3]} -"
+            for level in KNOWLEDGE_LEVELS
+        )
+        infos = self.last_infos
+        levels = [info.get("curriculum_level", 0) for info in infos]
+        top = infos[0].get("curriculum_max", 0) if infos else 0
+        elapsed = max(time.monotonic() - started, 1e-6)
+        sps = (timesteps - start_steps) / elapsed
+        floors = ""
+        if self.multifloor:
+            descent_avg = sum(self.descents) / max(len(self.descents), 1)
+            upper = (
+                f"{sum(self.upper_results) / len(self.upper_results):.0%} of {len(self.upper_results)}"
+                if self.upper_results else "-"
+            )
+            riders = sum(1 for info in infos if info.get("on_stair"))
+            total = sum(int(info.get("total_descended", 0)) for info in infos)
+            floors = (
+                f"  floors_descended/ep {descent_avg:.2f}  floors_descended_total {total}  "
+                f"upper-floor-start exits {upper}  on stairs now {riders}"
+            )
+        reshuffle = f"  reshuffles {self.reshuffles}" if self.reshuffles else ""
+        return (
+            f"[evac] steps {timesteps}  episodes {self.episodes}  exits {self.exits}  "
+            f"recent success {rate:.0%} ({by_knowledge})  stumbles/ep {stumble_avg:.2f}  "
+            f"active {self.active_count}/{self.slot_count}  "
+            f"curriculum {min(levels, default=0)}-{max(levels, default=0)}/{top}  {sps:.0f} steps/s"
+            f"{reshuffle}{floors}"
+        )
 
 
-def launch_some_visible(original):
-    def launch(self, env_path, port, show_window, *rest, **kwargs):
-        return original(self, env_path, port, port < args.port + args.watch, *rest, **kwargs)
-    return launch
+def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len, stats):
+    device = obs.device
+    n_env = obs.shape[0]
+    obs_buf = []
+    critic_buf = []
+    action_buf = []
+    logp_buf = []
+    value_buf = []
+    reward_buf = []
+    done_buf = []
+    h_actor_buf = []
+    h_critic_buf = []
+    for t in range(n_steps):
+        if t % seq_len == 0:
+            h_actor_buf.append(h_actor.detach().clone())
+            h_critic_buf.append(h_critic.detach().clone())
+        with torch.no_grad():
+            mean, h_actor_new = model.actor_step(obs, h_actor)
+            value, h_critic_new = model.critic_step(obs, critic, h_critic)
+            dist = model.action_dist(mean)
+            raw = dist.sample()
+            logp = dist.log_prob(raw).sum(-1)
+        env_action = raw.detach().clamp(-1.0, 1.0).cpu().numpy().astype(np.float32)
+        next_dict, rewards, dones, infos = env.step(env_action)
+        next_obs, next_critic = obs_to_tensors(next_dict, device)
+        if next_obs.shape[0] != n_env or next_critic.shape[-1] != CRITIC_SIZE:
+            raise RuntimeError("Godot step returned an unexpected observation shape")
+        done_np = np.asarray(dones, dtype=np.bool_).reshape(n_env)
+        reward_np = np.asarray(rewards, dtype=np.float32).reshape(n_env)
+        active_np = (critic[:, 0] > 0.5).detach().cpu().numpy()
+        stats.note_step(infos, done_np, active_np)
+        done_t = torch.as_tensor(done_np, device=device, dtype=obs.dtype)
+        obs_buf.append(obs)
+        critic_buf.append(critic)
+        action_buf.append(raw.detach())
+        logp_buf.append(logp.detach())
+        value_buf.append(value.detach())
+        reward_buf.append(torch.as_tensor(reward_np, device=device))
+        done_buf.append(done_t)
+        h_actor = h_actor_new.detach() * (1.0 - done_t).unsqueeze(-1)
+        h_critic = h_critic_new.detach() * (1.0 - done_t).unsqueeze(-1)
+        obs = next_obs
+        critic = next_critic
+    with torch.no_grad():
+        last_value, _unused = model.critic_step(obs, critic, h_critic)
+    rewards_t = torch.stack(reward_buf, dim=0)
+    values_t = torch.stack(value_buf, dim=0)
+    dones_t = torch.stack(done_buf, dim=0)
+    advantages, returns = compute_gae(rewards_t, values_t, dones_t, last_value.detach())
+    obs_t = torch.stack(obs_buf, dim=0)
+    critic_t = torch.stack(critic_buf, dim=0)
+    active = critic_t[..., 0] > 0.5
+    advantages = normalize_advantages(advantages, active)
+    batch = {
+        "obs": pack_time(obs_t, seq_len),
+        "critic": pack_time(critic_t, seq_len),
+        "actions": pack_time(torch.stack(action_buf, dim=0), seq_len),
+        "old_logp": pack_time(torch.stack(logp_buf, dim=0), seq_len),
+        "old_values": pack_time(values_t, seq_len),
+        "returns": pack_time(returns, seq_len),
+        "advantages": pack_time(advantages, seq_len),
+        "dones": pack_time(dones_t, seq_len),
+        "h_actor": pack_hidden(h_actor_buf),
+        "h_critic": pack_hidden(h_critic_buf),
+        "raw_obs": obs_t,
+        "raw_critic": critic_t,
+        "raw_active": active,
+    }
+    return batch, obs, critic, h_actor, h_critic
 
 
-def build_model(env, device):
-    resume = None if args.fresh else (args.resume or (args.save if os.path.exists(args.save) else None))
-    if is_legacy(resume):
-        raise SystemExit(f"Refusing to load {resume}: it was trained with an older observation space. Use --fresh or a new --save path.")
-    if resume and os.path.exists(resume):
-        try:
-            model = PPO.load(resume, env=env, device=device, tensorboard_log=LOG_DIR)
-        except ValueError as error:
-            raise SystemExit(f"Cannot continue from {resume}: its observation or action space does not match the current agents ({error}). Use --fresh or a new --save path.")
-        print(f"Continuing from {resume}")
-        return model
-    print("Starting a fresh model")
-    return PPO(
-        "MultiInputPolicy",
-        env,
-        verbose=1,
-        learning_rate=args.learning_rate,
-        n_steps=args.n_steps,
-        batch_size=args.batch_size,
-        n_epochs=5,
-        gamma=0.99,
-        gae_lambda=0.95,
-        clip_range=0.2,
-        ent_coef=0.001,
-        policy_kwargs={"net_arch": {"pi": [128, 128], "vf": [128, 128]}},
-        tensorboard_log=LOG_DIR,
-        device=device,
+def apply_normalizer_update(model, batch):
+    model.obs_rms.update(batch["raw_obs"], batch["raw_active"])
+    model.critic_obs_rms.update(batch["raw_obs"], batch["raw_active"])
+    model.critic_priv_rms.update(batch["raw_critic"], batch["raw_active"])
+
+
+def checkpoint_prefix(save_path):
+    if os.path.abspath(save_path) == os.path.abspath(DEFAULT_SAVE):
+        return "evac_v5"
+    return "evac_" + os.path.splitext(os.path.basename(save_path))[0]
+
+
+def policy_json_path(path):
+    root, _ext = os.path.splitext(path)
+    return root + ".json"
+
+
+def save_checkpoint(model, optimizer, timesteps, path, checkpoint_dir=None, label=None):
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    payload = {
+        "format": "evac_recurrent_v1_train",
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "timesteps": int(timesteps),
+    }
+    torch.save(payload, path)
+    export_actor_json(model, policy_json_path(path))
+    if checkpoint_dir is not None and label is not None:
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        copy_path = os.path.join(checkpoint_dir, f"{checkpoint_prefix(path)}_{label}.pt")
+        torch.save(payload, copy_path)
+        export_actor_json(model, policy_json_path(copy_path))
+    return policy_json_path(path)
+
+
+def load_checkpoint(path, model, optimizer, device):
+    try:
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        ckpt = torch.load(path, map_location=device)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        model.load_state_dict(ckpt["model"])
+        if optimizer is not None and "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        return int(ckpt.get("timesteps", 0))
+    model.load_state_dict(ckpt)
+    return 0
+
+
+def is_legacy(path):
+    if path is None:
+        return False
+    real = os.path.realpath(os.path.expanduser(path))
+    return real in LEGACY_MODELS or real.endswith(".zip")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--save", default=DEFAULT_SAVE)
+    parser.add_argument("--building", default=None)
+    parser.add_argument("--buildings", default=None)
+    parser.add_argument("--multifloor", choices=("auto", "0", "1"), default="auto")
+    parser.add_argument("--rotate", default="random")
+    parser.add_argument("--mirror", default="random")
+    parser.add_argument("--block-exits", type=int, default=1)
+    parser.add_argument("--random-agents", type=int, default=1)
+    parser.add_argument("--spawn-floors", default="all")
+    parser.add_argument("--spread-floors", type=int, default=1)
+    parser.add_argument("--reshuffle-episodes", type=int, default=400)
+    parser.add_argument("--curriculum", type=int, default=1)
+    parser.add_argument("--no-curriculum", action="store_true")
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--steps", type=int, default=5_000_000)
+    parser.add_argument("--minutes", type=float, default=None)
+    parser.add_argument("--envs", type=int, default=16)
+    parser.add_argument("--agents", type=int, default=24)
+    parser.add_argument("--watch", type=int, default=0)
+    parser.add_argument("--floor", type=int, default=0)
+    parser.add_argument("--speedup", type=float, default=40)
+    parser.add_argument("--port", type=int, default=GodotEnv.DEFAULT_PORT)
+    parser.add_argument("--checkpoint-dir", default=DEFAULT_CHECKPOINTS)
+    parser.add_argument("--episode-steps", type=int, default=400)
+    parser.add_argument("--n-steps", type=int, default=128)
+    parser.add_argument("--seq-len", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=4096)
+    parser.add_argument("--lr", "--learning-rate", dest="lr", type=float, default=3e-4)
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--seed", type=int, default=0)
+    return parser
+
+
+def extra_args_from(args):
+    curriculum = 0 if args.no_curriculum else int(args.curriculum)
+    extra = {
+        "rotate": args.rotate,
+        "mirror": args.mirror,
+        "block_exits": int(args.block_exits),
+        "random_agents": int(args.random_agents),
+        "spawn_floors": args.spawn_floors,
+        "spread_floors": int(args.spread_floors),
+        "reshuffle_episodes": int(args.reshuffle_episodes),
+        "curriculum": curriculum,
+        "floor": int(args.floor),
+        "episode_steps": int(args.episode_steps),
+        "agents": int(args.agents),
+    }
+    if args.building:
+        extra["building"] = godot_building(args.building)
+    if args.buildings:
+        extra["buildings"] = args.buildings
+    elif not args.building:
+        extra["buildings"] = "all"
+    if args.multifloor != "auto":
+        extra["multifloor"] = args.multifloor
+    for key, value in extra.items():
+        if " " in godot_text(value):
+            raise SystemExit(f"--{key} must not contain spaces")
+    return extra
+
+
+def make_env(args):
+    return EvacVecEnv(
+        env_path=ENV_PATH,
+        n_parallel=args.envs,
+        seed=args.seed,
+        port=args.port,
+        show_window=False,
+        speedup=args.speedup,
+        watch=args.watch,
+        extra_args=extra_args_from(args),
     )
+
+
+def check_spaces(env, obs, critic):
+    action_shape = tuple(env.action_space.shape)
+    if action_shape != (ACTION_SIZE,):
+        raise SystemExit(f"expected a Box({ACTION_SIZE}) action, Godot reported {env.action_space}")
+    if obs.shape[-1] != OBS_SIZE or critic.shape[-1] != CRITIC_SIZE:
+        raise SystemExit(
+            f"expected obs {OBS_SIZE} and critic {CRITIC_SIZE}, got {tuple(obs.shape)} and {tuple(critic.shape)}"
+        )
+    if obs.shape[0] != env.num_envs:
+        raise SystemExit(f"observation batch {obs.shape[0]} does not match num_envs {env.num_envs}")
+
+
+def train_loop(env, model, optimizer, args, writer, timesteps, on_ready=None):
+    device = next(model.parameters()).device
+    obs, critic = obs_to_tensors(env.reset(), device)
+    check_spaces(env, obs, critic)
+    if on_ready is not None:
+        on_ready()
+    h_actor, h_critic = model.initial_hidden(env.num_envs, device=device)
+    stats = EvacStats()
+    started = time.monotonic()
+    start_steps = timesteps
+    limit = args.minutes * 60.0 if args.minutes is not None and args.minutes > 0 else None
+    target = UNLIMITED_STEPS if limit is not None else args.steps
+    next_report = timesteps + REPORT_EVERY
+    next_ckpt = timesteps + CHECKPOINT_EVERY
+    minibatch = max(1, int(args.batch_size / args.seq_len))
+    while timesteps < target:
+        if limit is not None and time.monotonic() - started >= limit:
+            print(f"Time limit of {limit / 60.0:.1f} minutes reached, stopping.", flush=True)
+            break
+        batch, obs, critic, h_actor, h_critic = collect_rollout(
+            env, model, obs, critic, h_actor, h_critic, args.n_steps, args.seq_len, stats,
+        )
+        metrics = ppo_update(
+            model, optimizer,
+            batch["obs"], batch["critic"], batch["actions"], batch["old_logp"], batch["old_values"],
+            batch["returns"], batch["advantages"], batch["dones"], batch["h_actor"], batch["h_critic"],
+            epochs=EPOCHS, minibatch_size=minibatch,
+        )
+        apply_normalizer_update(model, batch)
+        timesteps += env.num_envs * args.n_steps
+        if writer is not None:
+            for key, value in metrics.items():
+                writer.add_scalar(f"train/{key}", value, timesteps)
+            writer.add_scalar("train/learning_rate", optimizer.param_groups[0]["lr"], timesteps)
+            stats.log(writer, timesteps)
+            writer.flush()
+        if timesteps >= next_report:
+            next_report += REPORT_EVERY
+            print(stats.line(timesteps, started, start_steps), flush=True)
+        if timesteps >= next_ckpt:
+            next_ckpt += CHECKPOINT_EVERY
+            json_path = save_checkpoint(
+                model, optimizer, timesteps, args.save, args.checkpoint_dir, timesteps,
+            )
+            print(f"checkpoint at {timesteps} steps -> {args.save} and {json_path}", flush=True)
+    return timesteps
 
 
 def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not 1 <= args.agents <= MAX_AGENTS:
+        parser.error(f"--agents must be between 1 and {MAX_AGENTS}")
+    if args.envs < 1:
+        parser.error("--envs must be at least 1")
+    if args.n_steps < 1 or args.seq_len < 1:
+        parser.error("--n-steps and --seq-len must be positive")
+    if args.n_steps % args.seq_len != 0:
+        parser.error("--n-steps must be divisible by --seq-len")
+    if args.watch < 0:
+        parser.error("--watch must be >= 0")
+    args.watch = min(args.watch, args.envs)
+    args.save = os.path.abspath(os.path.expanduser(args.save))
+    args.checkpoint_dir = os.path.abspath(os.path.expanduser(args.checkpoint_dir))
+    if args.resume:
+        args.resume = os.path.abspath(os.path.expanduser(args.resume))
     if is_legacy(args.save):
         raise SystemExit(f"Refusing to overwrite {args.save}: it belongs to an older agent.")
+    resume_path = None
+    if not args.fresh:
+        resume_path = args.resume or (args.save if os.path.exists(args.save) else None)
+    if is_legacy(resume_path):
+        raise SystemExit(f"Refusing to load {resume_path}: it was trained with an older observation space.")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA was requested but is not available. Pass --device cpu to train without it.")
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
     torch.set_num_threads(4)
-    device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
-    GodotEnv._launch_env = launch_some_visible(GodotEnv._launch_env)
-    extra = {}
-    if args.building:
-        extra["building"] = godot_building(args.building)
-    if args.multifloor != "auto":
-        extra["multifloor"] = args.multifloor
-    env = StableBaselinesGodotEnv(
-        env_path=ENV_PATH,
-        show_window=False,
-        speedup=args.speedup,
-        n_parallel=args.envs,
-        port=args.port,
-        floor=args.floor,
-        agents=args.agents,
-        episode_steps=args.episode_steps,
-        curriculum=0 if args.no_curriculum else 1,
-        **extra,
-    )
-    env = VecMonitor(env)
-    model = build_model(env, device)
-    os.makedirs(args.checkpoint_dir, exist_ok=True)
-    os.makedirs(os.path.dirname(os.path.abspath(args.save)), exist_ok=True)
-    callbacks = [
-        CheckpointCallback(save_freq=max(200_000 // env.num_envs, 1), save_path=args.checkpoint_dir, name_prefix=checkpoint_prefix()),
-        EvacuationStatsCallback(),
-    ]
-    steps = args.steps
-    if args.minutes is not None and args.minutes > 0:
-        callbacks.append(TimeLimitCallback(args.minutes))
-        steps = UNLIMITED_STEPS
-    print(f"Training the evacuation agent: {args.envs} Godot processes x {args.agents} agents = {env.num_envs} environments on {device}")
-    print(f"Building {args.building or 'default (server_data/draw.json)'}, multifloor {args.multifloor}, saving to {args.save}, checkpoints in {args.checkpoint_dir}")
+    env = None
+    writer = None
+    model = None
+    optimizer = None
+    timesteps = 0
+    ready = False
     try:
-        model.learn(total_timesteps=steps, reset_num_timesteps=False, tb_log_name="PPO_" + checkpoint_prefix(), callback=CallbackList(callbacks))
+        env = make_env(args)
+        if len(env.envs) != args.envs:
+            raise SystemExit(f"launched {len(env.envs)} Godot processes, expected {args.envs}")
+        model = EvacActorCritic().to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, eps=1e-5)
+        if resume_path:
+            timesteps = load_checkpoint(resume_path, model, optimizer, device)
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr
+            print(f"Continuing from {resume_path} at {timesteps} steps")
+        else:
+            print("Starting a fresh model")
+        os.makedirs(LOG_DIR, exist_ok=True)
+        writer = SummaryWriter(LOG_DIR)
+        launched = ", ".join(f"{key}={godot_text(value)}" for key, value in extra_args_from(args).items())
+        print(
+            f"Training the evacuation agent: {args.envs} Godot processes x {args.agents} agents "
+            f"= {env.num_envs} slots on {device}",
+            flush=True,
+        )
+        print(f"Godot args: {launched}", flush=True)
+        print(f"Saving to {args.save}, checkpoints in {args.checkpoint_dir}, tensorboard {LOG_DIR}", flush=True)
+
+        def mark_ready():
+            nonlocal ready
+            ready = True
+
+        timesteps = train_loop(env, model, optimizer, args, writer, timesteps, mark_ready)
     except KeyboardInterrupt:
-        print("Interrupted, saving...")
+        print("Interrupted, saving...", flush=True)
     finally:
-        model.save(args.save)
-        export_policy(model, policy_json_path(args.save))
-        print(f"Saved to {args.save} and viewer policy {policy_json_path(args.save)}")
-        env.close()
+        if ready and model is not None and optimizer is not None:
+            json_path = save_checkpoint(model, optimizer, timesteps, args.save, args.checkpoint_dir, f"final_{timesteps}")
+            print(f"Saved to {args.save} and viewer policy {json_path}", flush=True)
+        if writer is not None:
+            writer.close()
+        if env is not None:
+            env.close()
 
 
 if __name__ == "__main__":

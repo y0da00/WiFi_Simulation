@@ -3,6 +3,7 @@ extends RefCounted
 const WEIGHTS = {
 	"progress": 1.0,
 	"time": -0.01,
+	"sprint": -0.02,
 	"wall": -0.05,
 	"agent_contact": -0.03,
 	"idle": -0.05,
@@ -12,8 +13,8 @@ const WEIGHTS = {
 	"dead_end_room": -0.75,
 	"stumble": -1.0,
 	"floor_down": 2.0,
-	"exit": 15.0,
-	"timeout": -3.0,
+	"exit": 10.0,
+	"timeout": -2.0,
 	"off_floor": -10.0,
 }
 
@@ -41,7 +42,9 @@ func reset() -> void:
 
 
 func add(term: String, amount := 1.0) -> float:
-	var value = WEIGHTS[term] * amount
+	if not WEIGHTS.has(term):
+		return 0.0
+	var value: float = WEIGHTS[term] * amount
 	episode_terms[term] += value
 	episode_counts[term] += 1
 	lifetime_counts[term] += 1
@@ -53,7 +56,7 @@ func add(term: String, amount := 1.0) -> float:
 
 
 func total() -> float:
-	var sum = 0.0
+	var sum := 0.0
 	for term in episode_terms:
 		sum += episode_terms[term]
 	return sum

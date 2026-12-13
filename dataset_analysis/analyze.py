@@ -149,6 +149,7 @@ if __name__ == "__main__":
     for (building_id, apt_id), idx in data.groupby(["building_id", "apartment_id"]).indices.items():
         buildings[building_id].append({"id": apt_id, "idx": idx})
     building_ids = list(buildings)
+    id_to_idx = {int(bid): idx for idx, bid in enumerate(building_ids)}
     print(len(building_ids), "buildings")
 
     
@@ -176,7 +177,15 @@ if __name__ == "__main__":
             json.dump(b, f)
         print(f"building {i + 1}/{len(building_ids)} (id {building_id}): {len(apartments)} apartments written")
 
-        cmd = input("Enter = next, number = go to building, q = quit: ").strip()
-        if cmd.lower() == "q":
-            break
-        i = int(cmd) - 1 if cmd.isdigit() else i + 1
+        while True:
+            cmd = input("Enter = next, building_id = go to building, q = quit: ").strip()
+            if cmd.lower() == "q":
+                i = len(building_ids)
+                break
+            if cmd == "":
+                i += 1
+                break
+            if cmd.isdigit() and int(cmd) in id_to_idx:
+                i = id_to_idx[int(cmd)]
+                break
+            print(f"No building with id {cmd}")

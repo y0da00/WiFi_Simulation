@@ -2,24 +2,36 @@ extends AIController3D
 
 const Rewards = preload("res://rl/evac_rewards.gd")
 
-const RAY_COUNT = 16
-const RAY_LENGTH = 6.0
+const RAY_COUNT = 24
+const RAY_CHANNELS = 5
+const RAY_LENGTH = 8.0
 const RAY_LIFT = 0.2
+const RAY_MARCH_STEP = 0.25
+const ENTITY_SLOTS = 12
+const ENTITY_FEATURES = 11
+const ENTITY_RADIUS = 10.0
+const REL_VEL_SCALE = 3.0
+const MAX_AGENT_TOKENS = 5
+const MAX_DOOR_TOKENS = 3
+const MAX_STAIR_TOKENS = 2
+const MAX_EXIT_TOKENS = 1
+const SIGN_DISTANCE = 3.0
+const PARTIAL_SIGN_PROB = 0.70
+const RUN_SPEED_REF = 4.0
+const PROPRIO_SIZE = 17
+const OBS_SIZE = RAY_COUNT * RAY_CHANNELS + ENTITY_SLOTS * ENTITY_FEATURES + PROPRIO_SIZE
+const CRITIC_SIZE = 16
 const WAYPOINT_CELLS = 8
 const DISTANCE_SCALE = 25.0
 const IDLE_WINDOW = 12
 const IDLE_DISTANCE = 0.5
 const VISIT_CELL = 0.5
-const MAX_ROOM_VISITS = 4.0
-const MAX_DOOR_PASSES = 3.0
 const DEAD_END_MARGIN = 0.05
-const NEIGHBOR_COUNT = 3
-const NEIGHBOR_RADIUS = 6.0
-const SIGHT_CHECKS = 8
-const RELATIVE_SPEED_SCALE = 2.0
+const SIGHT_CHECKS = 12
+const CROWD_RADIUS = 2.0
 const CROWD_SCALE = 8.0
 const CONTACT_REACH = 0.04
-const STUMBLE_CAP = 0.045
+const STUMBLE_CAP = 0.06
 const CROWD_CONTACT_RATE = 0.0035
 const CROWD_SPEED_BASE = 0.4
 const CROWD_PUSH_SCALE = 2.5
@@ -29,17 +41,19 @@ const HAZARD_SPEED_START = 0.62
 const HAZARD_RADIUS = 1.2
 const DOOR_HAZARD = 0.55
 const STAIR_HAZARD = 1.0
-const NORMAL_SPEED_OBS_MAX = 1.2
-const EXIT_SIGHT_RADIUS = 8.0
+const SPRINT_STUMBLE_MULT = 1.6
+const EXHAUSTED_STUMBLE_MULT = 1.3
+const EXIT_SIGHT_RADIUS = 10.0
 const FAMILIAR_CHANCE = 0.30
 const PARTIAL_CHANCE = 0.40
 const UNFAMILIAR_CHANCE = 0.30
 const PARTIAL_ANGLE_NOISE = PI * 40.0 / 180.0
-const STAIR_ENTRY_DEPTH = 0.6
+const STAIR_ENTRY_DEPTH = 0.8
+const STAIR_ENTRY_PAD = 0.14
+const STAIR_EXIT_MARGIN = 0.05
 const STAIR_ESCAPE = 0.35
 const STEPS_PER_METER = 12.0
 const STEP_MARGIN = 100
-const STAIR_VERTICAL_SCALE = 1.0
 
 enum Knowledge {FAMILIAR, PARTIAL, UNFAMILIAR}
 const KNOWLEDGE_NAMES = ["familiar", "partial", "unfamiliar"]
@@ -80,10 +94,12 @@ var window_hazard := 0.0
 var ray_hits := []
 var ray_doors := []
 var ray_agents := []
+var object_ray_distance := -1.0
 var visible_neighbors := []
 var knowledge := Knowledge.FAMILIAR
 var finished_knowledge := Knowledge.FAMILIAR
 var partial_angle_offset := 0.0
+var partial_sign_available := false
 var exit_targets := []
 var awaiting_decision := false
 
@@ -91,12 +107,16 @@ var episodes_done := 0
 var successes := 0
 var stumbles := 0
 var finished_stumbles := 0
+var finished_active := true
 var last_result := ""
 var last_episode_reward := 0.0
 var last_episode_steps := 0
 var history := []
 var retired := false
+var dormant := false
 var drill_exit_time := -1.0
+var policy_state := PackedFloat32Array()
+var prev_action := [0.0, 0.0, 0.0]
 
 
 func _ready() -> void:
@@ -122,26 +142,114 @@ func _physics_process(delta: float) -> void:
 		start_episode()
 		reset()
 		return
-	if retired:
+	if retired or dormant:
 		return
 	track()
 
 
+func world_to_local(v: Vector2) -> Vector2:
+	var y: float = agent.heading_yaw()
+	var f := Vector2(-sin(y), -cos(y))
+	var r := Vector2(cos(y), -sin(y))
+	return Vector2(v.dot(r), v.dot(f))
+
+
+func to_local_2d(v: Vector2) -> Vector2:
+	return world_to_local(v)
+
+
+func to_world(l: Vector2) -> Vector2:
+	var y: float = agent.heading_yaw()
+	var f := Vector2(-sin(y), -cos(y))
+	var r := Vector2(cos(y), -sin(y))
+	return r * l.x + f * l.y
+
+
+func local_to_world(l: Vector2) -> Vector2:
+	return to_world(l)
+
+
 func gain(term: String, amount := 1.0) -> void:
+	if dormant or retired:
+		return
 	reward += rewards.add(term, amount)
 
 
+func open_exits_on_floor() -> Array:
+	if world != null and world.has_method("open_exits"):
+		return world.open_exits(floor_index)
+	if nav_floor != null:
+		return nav_floor.exits
+	return []
+
+
 func start_episode() -> void:
+	nav = world.nav
 	if world.drill:
 		retired = false
 		drill_exit_time = -1.0
-		agent.set_physics_process(true)
-		agent.visible = true
 		world.ensure_drill_live()
+	var active := true
+	if world.has_method("roll_active"):
+		active = world.roll_active(self)
+	if not active:
+		enter_dormant()
+		return
+	var spawn: Dictionary = world.pick_spawn(self)
+	init_active_episode(int(spawn.floor), spawn.position)
+
+
+func start_episode_at(target_floor: int, position: Vector2) -> void:
+	nav = world.nav
+	init_active_episode(target_floor, position)
+
+
+func enter_dormant() -> void:
+	dormant = true
+	retired = false
 	clear_stair()
-	var spawn = world.pick_spawn(self)
-	world.move_agent_floor(self, floor_index, spawn.floor)
-	floor_index = spawn.floor
+	if world.floor_members.has(floor_index):
+		world.floor_members[floor_index].erase(self)
+	floor_index = 0
+	start_floor = 0
+	lowest_floor = 0
+	floors_descended = 0
+	nav_floor = nav.floors[0] if nav != null and not nav.floors.is_empty() else null
+	agent.requested_movement = Vector2.ZERO
+	agent.sprint_intent = false
+	agent.sprinting = false
+	agent.exhausted = false
+	agent.stamina = 1.0
+	agent.velocity = Vector3.ZERO
+	agent.collision_layer = 0
+	agent.collision_mask = 0
+	agent.visible = false
+	agent.set_physics_process(false)
+	policy_state = PackedFloat32Array()
+	prev_action = [0.0, 0.0, 0.0]
+	rewards.reset()
+	reward = 0.0
+	decision_steps = 0
+	max_steps = base_steps
+	stumbles = 0
+	window_contacts = 0
+	window_push = 0.0
+	window_hazard = 0.0
+	visible_neighbors.clear()
+	ray_hits.clear()
+	ray_doors.clear()
+	ray_agents.clear()
+
+
+func init_active_episode(target_floor: int, spawn_pos: Vector2) -> void:
+	dormant = false
+	retired = false
+	agent.set_physics_process(true)
+	agent.visible = true
+	clear_stair()
+	var clamped_floor := clampi(target_floor, 0, nav.floors.size() - 1)
+	world.move_agent_floor(self, floor_index, clamped_floor)
+	floor_index = clamped_floor
 	start_floor = floor_index
 	lowest_floor = floor_index
 	floors_descended = 0
@@ -150,7 +258,11 @@ func start_episode() -> void:
 	sample_knowledge()
 	agent.sample_max_speed(world.rng)
 	agent.set_knowledge_marker(knowledge)
-	agent.place(spawn.position, nav_floor.y, world.agent_mask(floor_index), world.body_mask(floor_index))
+	agent.place(spawn_pos, nav_floor.y, world.agent_mask(floor_index), world.body_mask(floor_index))
+	var init_angle: float = world.rng.randf_range(0.0, TAU)
+	agent.set_heading_from(Vector2(cos(init_angle), sin(init_angle)))
+	policy_state = PackedFloat32Array()
+	prev_action = [0.0, 0.0, 0.0]
 	rewards.reset()
 	episode += 1
 	decision_steps = 0
@@ -158,12 +270,13 @@ func start_episode() -> void:
 	window_contacts = 0
 	window_push = 0.0
 	window_hazard = 0.0
-	previous_distance = nav.building_distance(floor_index, spawn.position)
+	partial_sign_available = world.rng.randf() < PARTIAL_SIGN_PROB
+	previous_distance = nav.building_distance(floor_index, spawn_pos)
 	max_steps = base_steps
-	var step_distance = nav.max_distance() if world.drill else previous_distance
+	var step_distance: float = nav.max_distance() if world.drill else previous_distance
 	if step_distance < INF and step_distance > 0.0:
-		max_steps = max(base_steps, int(ceil(step_distance * STEPS_PER_METER)) + STEP_MARGIN)
-	var idx = nav.cell_at(spawn.position)
+		max_steps = maxi(base_steps, int(ceil(step_distance * STEPS_PER_METER)) + STEP_MARGIN)
+	var idx: int = nav.cell_at(spawn_pos)
 	current_room = room_key(nav_floor.room_of[idx]) if idx >= 0 and nav_floor.room_of[idx] >= 0 else -1
 	current_door = -1
 	door_since_room = -1
@@ -172,7 +285,7 @@ func start_episode() -> void:
 	if current_room >= 0:
 		room_visits[current_room] = 1
 	door_passes = {}
-	visit_key = visit_cell(spawn.position)
+	visit_key = visit_cell(spawn_pos)
 	visited_cells = {visit_key: 1}
 	recent_positions = []
 
@@ -193,18 +306,18 @@ func update_stair(pos: Vector2) -> void:
 	if not nav.multifloor:
 		return
 	if stair != null:
-		var x = stair.along(pos)
-		if x < 0.0:
+		var x: float = stair.along(pos)
+		if x < -STAIR_EXIT_MARGIN:
 			leave_stair(stair.lo)
-		elif x > stair.run:
+		elif x > stair.run + STAIR_EXIT_MARGIN:
 			leave_stair(stair.hi)
-		elif abs(stair.lateral(pos)) > stair.width * 0.5 + STAIR_ESCAPE:
+		elif absf(stair.lateral(pos)) > stair.width * 0.5 + STAIR_ESCAPE:
 			leave_stair(stair.lo if x < stair.run * 0.5 else stair.hi)
 		return
 	for s in nav.stairs_touching(floor_index):
-		if not s.inside(pos):
+		if not s.inside(pos, STAIR_ENTRY_PAD):
 			continue
-		var x = s.along(pos)
+		var x: float = s.along(pos)
 		if (floor_index == s.lo and x <= STAIR_ENTRY_DEPTH) or (floor_index == s.hi and x >= s.run - STAIR_ENTRY_DEPTH):
 			enter_stair(s)
 			return
@@ -240,7 +353,7 @@ func leave_stair(next_floor: int) -> void:
 
 
 func change_floor(next_floor: int) -> void:
-	var previous = floor_index
+	var previous := floor_index
 	world.move_agent_floor(self, floor_index, next_floor)
 	floor_index = next_floor
 	nav_floor = nav.floors[floor_index]
@@ -252,35 +365,45 @@ func change_floor(next_floor: int) -> void:
 		floors_descended += previous - next_floor
 		total_descended += previous - next_floor
 		if next_floor < lowest_floor:
-			var newly_lower = lowest_floor - next_floor
+			var newly_lower := lowest_floor - next_floor
 			lowest_floor = next_floor
 			gain("floor_down", newly_lower)
 
 
+func near_stair_entry(pos: Vector2) -> bool:
+	if not nav.multifloor:
+		return false
+	for s in nav.stairs_touching(floor_index):
+		if s.inside(pos, STAIR_ENTRY_PAD + 0.1):
+			return true
+	return false
+
+
 func track() -> void:
-	if awaiting_decision:
+	if awaiting_decision or dormant or retired:
 		return
-	var pos = agent.plane_position()
+	var pos: Vector2 = agent.plane_position()
 	update_stair(pos)
-	var idx = nav.cell_at(pos)
-	var on_floor = idx >= 0 and nav_floor.in_floor[idx] == 1
-	if stair == null and not on_floor and nav.stair_band(floor_index, pos) == null:
+	var idx: int = nav.cell_at(pos)
+	var on_floor: bool = idx >= 0 and nav_floor.in_floor[idx] == 1
+	if stair == null and not on_floor and nav.stair_band(floor_index, pos) == null and not near_stair_entry(pos):
 		finish("off_floor")
 		return
-	var at_exit = stair == null and on_floor and nav_floor.exit[idx] == 1
+	var at_exit: bool = stair == null and on_floor and nav_floor.exit[idx] == 1
 	if agent.fallen:
 		if at_exit:
 			finish("exit")
 		return
 	remember_crowd(pos)
-	window_hazard = max(window_hazard, hazard_level(pos, idx))
+	window_hazard = maxf(window_hazard, hazard_level(pos, idx))
 	if agent.wall_contact:
 		gain("wall", 1.0 / world.action_repeat)
 	if agent.agent_contact:
 		gain("agent_contact", 1.0 / world.action_repeat)
-	var d = nav.building_distance(floor_index, pos, stair)
+	var d: float = nav.building_distance(floor_index, pos, stair)
 	if d < INF:
-		gain("progress", previous_distance - d)
+		if previous_distance < INF:
+			gain("progress", previous_distance - d)
 		previous_distance = d
 	if at_exit:
 		finish("exit")
@@ -288,16 +411,16 @@ func track() -> void:
 	if stair != null or not on_floor:
 		current_door = -1
 	else:
-		var door = nav_floor.door_of[idx]
+		var door: int = nav_floor.door_of[idx]
 		if door >= 0:
 			current_door = door_key(door)
 			door_since_room = current_door
 		else:
 			current_door = -1
-			var room = nav_floor.room_of[idx]
+			var room: int = nav_floor.room_of[idx]
 			if room >= 0 and room_key(room) != current_room:
 				enter_room(room)
-	var key = visit_cell(pos)
+	var key := visit_cell(pos)
 	if key != visit_key:
 		visit_key = key
 		if visited_cells.has(key):
@@ -306,7 +429,7 @@ func track() -> void:
 
 
 func enter_room(room_index: int) -> void:
-	var room = room_key(room_index)
+	var room := room_key(room_index)
 	if door_since_room >= 0:
 		door_passes[door_since_room] = door_passes.get(door_since_room, 0) + 1
 		if door_passes[door_since_room] >= 2:
@@ -321,8 +444,40 @@ func enter_room(room_index: int) -> void:
 	door_since_room = -1
 
 
+func finish_dormant() -> void:
+	last_result = "dormant"
+	last_episode_reward = 0.0
+	last_episode_steps = decision_steps
+	finished_stumbles = 0
+	finished_descended = 0
+	finished_start_floor = 0
+	finished_floor = 0
+	finished_knowledge = knowledge
+	finished_active = false
+	done = true
+	start_episode()
+	awaiting_decision = true
+
+
 func finish(result: String) -> void:
 	if retired:
+		return
+	if result == "reshuffle":
+		last_result = "reshuffle"
+		last_episode_reward = rewards.total()
+		last_episode_steps = decision_steps
+		finished_stumbles = stumbles
+		finished_descended = floors_descended
+		finished_start_floor = start_floor
+		finished_floor = floor_index
+		finished_knowledge = knowledge
+		finished_active = not dormant
+		done = true
+		start_episode()
+		awaiting_decision = true
+		return
+	if dormant:
+		finish_dormant()
 		return
 	gain(result)
 	episodes_done += 1
@@ -336,6 +491,7 @@ func finish(result: String) -> void:
 	finished_start_floor = start_floor
 	finished_floor = floor_index
 	finished_knowledge = knowledge
+	finished_active = true
 	history.push_front(result == "exit")
 	if history.size() > 50:
 		history.pop_back()
@@ -355,6 +511,8 @@ func finish(result: String) -> void:
 func retire_agent() -> void:
 	retired = true
 	agent.requested_movement = Vector2.ZERO
+	agent.sprint_intent = false
+	agent.sprinting = false
 	agent.velocity = Vector3.ZERO
 	agent.collision_layer = 0
 	agent.collision_mask = 0
@@ -367,9 +525,12 @@ func retire_agent() -> void:
 
 func begin_decision() -> bool:
 	awaiting_decision = false
+	partial_sign_available = world.rng.randf() < PARTIAL_SIGN_PROB
 	gain("time")
+	if agent.sprinting:
+		gain("sprint", 1.0 - agent.stamina)
 	if not agent.fallen:
-		var pos = agent.plane_position()
+		var pos: Vector2 = agent.plane_position()
 		recent_positions.append(pos)
 		if recent_positions.size() > IDLE_WINDOW:
 			recent_positions.pop_front()
@@ -384,7 +545,7 @@ func begin_decision() -> bool:
 
 
 func consider_stumble() -> void:
-	var chance = stumble_chance()
+	var chance := stumble_chance()
 	window_contacts = 0
 	window_push = 0.0
 	window_hazard = 0.0
@@ -397,168 +558,423 @@ func consider_stumble() -> void:
 
 
 func stumble_chance() -> float:
-	var speed_ratio = clamp(Vector2(agent.velocity.x, agent.velocity.z).length() / agent.nominal_limit(), 0.0, 1.5)
-	var crowd = 0.0
+	var speed_ratio := clampf(agent.current_speed() / maxf(agent.nominal_limit(), 0.1), 0.0, 2.0)
+	var crowd := 0.0
 	if window_contacts > 0:
-		var push_ratio = clamp(window_push / CROWD_PUSH_SCALE, 0.0, 3.0)
-		var pressure = float(window_contacts) * (CROWD_SPEED_BASE + speed_ratio) * (CROWD_PUSH_BASE + push_ratio)
+		var push_ratio := clampf(window_push / CROWD_PUSH_SCALE, 0.0, 3.0)
+		var pressure := float(window_contacts) * (CROWD_SPEED_BASE + speed_ratio) * (CROWD_PUSH_BASE + push_ratio)
 		crowd = CROWD_CONTACT_RATE * pressure
-	var excess = 0.0
+	var excess := 0.0
 	if speed_ratio > HAZARD_SPEED_START:
-		excess = clamp((speed_ratio - HAZARD_SPEED_START) / (1.0 - HAZARD_SPEED_START), 0.0, 1.0)
-	return clamp(crowd + HAZARD_RATE * window_hazard * excess, 0.0, STUMBLE_CAP)
+		excess = clampf((speed_ratio - HAZARD_SPEED_START) / (1.0 - HAZARD_SPEED_START), 0.0, 1.5)
+	var chance := crowd + HAZARD_RATE * window_hazard * excess
+	if agent.sprinting:
+		chance *= SPRINT_STUMBLE_MULT
+	elif agent.exhausted:
+		chance *= EXHAUSTED_STUMBLE_MULT
+	return clampf(chance, 0.0, STUMBLE_CAP)
 
 
 func remember_crowd(pos: Vector2) -> void:
-	var contacts = 0
-	var push = 0.0
-	var reach = agent.RADIUS * 2.0 + CONTACT_REACH
-	var y = agent.global_position.y
+	var contacts := 0
+	var push := 0.0
+	var reach: float = agent.RADIUS * 2.0 + CONTACT_REACH
+	var y: float = agent.global_position.y
 	for other in world.perceivable(self):
-		if other == self or abs(other.agent.global_position.y - y) > agent.HALF_HEIGHT:
+		if other == self or other.dormant or other.retired or absf(other.agent.global_position.y - y) > agent.HALF_HEIGHT:
 			continue
-		var offset = other.agent.plane_position() - pos
-		var dist = offset.length()
+		var offset: Vector2 = other.agent.plane_position() - pos
+		var dist := offset.length()
 		if dist > reach or dist < 0.01:
 			continue
 		contacts += 1
-		var away = offset / dist
-		var rel = Vector2(other.agent.velocity.x - agent.velocity.x, other.agent.velocity.z - agent.velocity.z)
-		push += max(0.0, -rel.dot(away))
-	contacts = max(contacts, agent.agent_contacts)
-	push = max(push, agent.contact_push)
-	window_contacts = max(window_contacts, contacts)
-	window_push = max(window_push, push)
+		var away := offset / dist
+		var rel := Vector2(other.agent.velocity.x - agent.velocity.x, other.agent.velocity.z - agent.velocity.z)
+		push += maxf(0.0, -rel.dot(away))
+	contacts = maxi(contacts, agent.agent_contacts)
+	push = maxf(push, agent.contact_push)
+	window_contacts = maxi(window_contacts, contacts)
+	window_push = maxf(window_push, push)
 
 
 func hazard_level(pos: Vector2, idx: int) -> float:
 	if nav.multifloor:
 		return multifloor_hazard(pos, idx)
-	var level = 0.0
-	var zone = STAIR_HAZARD if nav_floor.exit_rule == "stair access" else DOOR_HAZARD
+	var level := 0.0
+	var zone := STAIR_HAZARD if nav_floor.exit_rule == "stair access" else DOOR_HAZARD
 	if idx >= 0 and nav_floor.door_of[idx] >= 0:
 		level = DOOR_HAZARD
 	if idx >= 0 and nav_floor.exit[idx] == 1:
-		level = max(level, zone)
-	var nearest = INF
-	for point in nav_floor.exits:
-		nearest = min(nearest, pos.distance_to(point))
+		level = maxf(level, zone)
+	var nearest := INF
+	for point in open_exits_on_floor():
+		nearest = minf(nearest, pos.distance_to(point))
 	if nearest < HAZARD_RADIUS:
-		level = max(level, (1.0 - nearest / HAZARD_RADIUS) * zone)
+		level = maxf(level, (1.0 - nearest / HAZARD_RADIUS) * zone)
 	return level
 
 
 func multifloor_hazard(pos: Vector2, idx: int) -> float:
 	if stair != null:
 		return STAIR_HAZARD
-	var level = 0.0
+	var level := 0.0
 	if idx >= 0 and nav_floor.door_of[idx] >= 0:
 		level = DOOR_HAZARD
 	if idx >= 0 and nav_floor.exit[idx] == 1:
-		level = max(level, DOOR_HAZARD)
-	for point in nav_floor.exits:
-		var dist = pos.distance_to(point)
+		level = maxf(level, DOOR_HAZARD)
+	for point in open_exits_on_floor():
+		var dist := pos.distance_to(point)
 		if dist < HAZARD_RADIUS:
-			level = max(level, (1.0 - dist / HAZARD_RADIUS) * DOOR_HAZARD)
+			level = maxf(level, (1.0 - dist / HAZARD_RADIUS) * DOOR_HAZARD)
 	for s in nav.stairs_touching(floor_index):
-		var end = s.mid_high if floor_index == s.hi else s.mid_low
-		var dist = pos.distance_to(end)
+		var end: Vector2 = s.mid_high if floor_index == s.hi else s.mid_low
+		var dist := pos.distance_to(end)
 		if dist < HAZARD_RADIUS:
-			level = max(level, (1.0 - dist / HAZARD_RADIUS) * STAIR_HAZARD)
+			level = maxf(level, (1.0 - dist / HAZARD_RADIUS) * STAIR_HAZARD)
 	return level
 
 
+func zero_array(n: int) -> Array:
+	var arr := []
+	arr.resize(n)
+	arr.fill(0.0)
+	return arr
+
+
+func get_obs_space() -> Dictionary:
+	return {
+		"obs": {"size": [OBS_SIZE], "space": "box"},
+		"critic": {"size": [CRITIC_SIZE], "space": "box"},
+	}
+
+
 func get_obs() -> Dictionary:
+	if world == null or nav == null or nav_floor == null or dormant or retired:
+		return {"obs": zero_array(OBS_SIZE), "critic": zero_array(CRITIC_SIZE)}
 	var obs := []
 	obs.append_array(ray_observation())
-	obs.append_array(neighbor_observation())
-	obs.append_array(route_observation())
-	obs.append_array(self_observation())
-	obs.append_array(floor_observation())
-	return {"obs": obs}
+	obs.append_array(entity_observation())
+	obs.append_array(proprio_observation())
+	return {"obs": obs, "critic": critic_observation()}
 
 
 func ray_observation() -> Array:
-	var values = []
+	var values := []
 	ray_hits.clear()
 	ray_doors.clear()
 	ray_agents.clear()
-	var space = agent.get_world_3d().direct_space_state
-	var from = agent.global_position + Vector3(0, RAY_LIFT, 0)
-	var query = PhysicsRayQueryParameters3D.new()
-	query.collision_mask = world.ray_mask(floor_index) if stair == null else world.stair_ray_mask(stair)
+	object_ray_distance = -1.0
+	if world == null or nav == null or nav_floor == null or dormant or retired:
+		return zero_array(RAY_COUNT * RAY_CHANNELS)
+	var space := agent.get_world_3d().direct_space_state
+	var pos: Vector2 = agent.plane_position()
+	var from := agent.global_position + Vector3(0.0, RAY_LIFT, 0.0)
+	var query := PhysicsRayQueryParameters3D.new()
+	if stair == null:
+		query.collision_mask = world.wall_mask(floor_index) | world.door_mask(floor_index)
+	else:
+		query.collision_mask = world.stair_bit() | world.wall_mask(stair.lo) | world.door_mask(stair.lo) | world.wall_mask(stair.hi) | world.door_mask(stair.hi)
 	query.exclude = [agent.get_rid()]
 	query.from = from
+	var has_floor_exits: bool = stair == null and not open_exits_on_floor().is_empty()
+	var check_stairs_down: bool = stair == null and nav.multifloor and not nav_floor.stairs_down.is_empty()
+	var cur_along: float = stair.along(pos) if stair != null else 0.0
+
 	for k in RAY_COUNT:
-		var angle = TAU * k / RAY_COUNT
-		query.to = from + Vector3(cos(angle), 0, sin(angle)) * RAY_LENGTH
-		var hit = space.intersect_ray(query)
-		if hit.is_empty():
-			values.append_array([0.0, 0.0, 0.0])
-			ray_hits.append(query.to)
-			ray_doors.append(false)
-			ray_agents.append(false)
-		else:
-			var is_door = hit.collider.has_meta("door")
-			var is_agent = hit.collider is CharacterBody3D
-			values.append(1.0 - from.distance_to(hit.position) / RAY_LENGTH)
-			values.append(1.0 if is_door else 0.0)
-			values.append(1.0 if is_agent else 0.0)
-			ray_hits.append(hit.position)
-			ray_doors.append(is_door)
-			ray_agents.append(is_agent)
+		var angle := TAU * float(k) / float(RAY_COUNT)
+		var dir2 := to_world(Vector2(-sin(angle), cos(angle)))
+		query.to = from + Vector3(dir2.x, 0.0, dir2.y) * RAY_LENGTH
+		var hit := space.intersect_ray(query)
+		var phys_dist := RAY_LENGTH
+		var phys_is_wall := false
+		var phys_is_door := false
+		var hit_point := query.to
+		if not hit.is_empty():
+			phys_dist = from.distance_to(hit.position)
+			hit_point = hit.position
+			if hit.collider.has_meta("door"):
+				phys_is_door = true
+			else:
+				phys_is_wall = true
+			if hit.collider.has_meta("user_object") and (object_ray_distance < 0.0 or phys_dist < object_ray_distance):
+				object_ray_distance = phys_dist
+
+		var exit_dist := INF
+		var stair_dist := INF
+		var door_cell_dist := INF
+		var t := RAY_MARCH_STEP
+		while t <= phys_dist + 0.001:
+			var sample_t := minf(t, phys_dist)
+			var p := pos + dir2 * sample_t
+			if stair != null:
+				if stair_dist == INF and stair.inside(p, 0.15) and stair.along(p) < cur_along - 0.05:
+					stair_dist = sample_t
+			else:
+				var idx: int = nav.cell_at(p)
+				if idx >= 0:
+					if has_floor_exits and exit_dist == INF and nav_floor.exit[idx] == 1:
+						exit_dist = sample_t
+					if door_cell_dist == INF and nav_floor.door_of[idx] >= 0:
+						door_cell_dist = sample_t
+				if check_stairs_down and stair_dist == INF:
+					for s in nav_floor.stairs_down:
+						if s.d_foot == INF:
+							continue
+						if s.in_band(p, floor_index, nav.STAIR_BAND_REACH, 0.15) or s.inside(p, 0.15) or p.distance_to(s.top_point) <= 0.55:
+							stair_dist = sample_t
+							break
+			if t >= phys_dist:
+				break
+			t += RAY_MARCH_STEP
+
+		var first_dist := phys_dist
+		if exit_dist < first_dist:
+			first_dist = exit_dist
+		if stair_dist < first_dist:
+			first_dist = stair_dist
+		if door_cell_dist < first_dist and not phys_is_door:
+			first_dist = door_cell_dist
+
+		var c0 := clampf(first_dist / RAY_LENGTH, 0.0, 1.0)
+		var c4 := 1.0 if exit_dist < INF else 0.0
+		var c3 := 1.0 if stair_dist < INF else 0.0
+		var c2 := 1.0 if (phys_is_door and phys_dist <= first_dist + 0.35) or (door_cell_dist < phys_dist and door_cell_dist <= first_dist + 0.1) else 0.0
+		var c1 := 1.0 if phys_is_wall and c2 == 0.0 and c3 == 0.0 and c4 == 0.0 else 0.0
+
+		values.append(c0)
+		values.append(c1)
+		values.append(c2)
+		values.append(c3)
+		values.append(c4)
+		ray_hits.append(from + Vector3(dir2.x, 0.0, dir2.y) * first_dist if first_dist < phys_dist else hit_point)
+		ray_doors.append(c2 > 0.5 or c4 > 0.5)
+		ray_agents.append(c3 > 0.5)
 	return values
 
 
-func neighbor_observation() -> Array:
-	var pos = agent.plane_position()
-	var nearby = []
-	var y = agent.global_position.y
+func make_token(rel_local: Vector2, dist: float, rel_vel_local: Vector2, kind: int) -> Array:
+	var tok := [
+		1.0,
+		clampf(rel_local.x / ENTITY_RADIUS, -1.0, 1.0),
+		clampf(rel_local.y / ENTITY_RADIUS, -1.0, 1.0),
+		clampf(dist / ENTITY_RADIUS, 0.0, 1.0),
+		clampf(rel_vel_local.x / REL_VEL_SCALE, -1.0, 1.0),
+		clampf(rel_vel_local.y / REL_VEL_SCALE, -1.0, 1.0),
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+		0.0,
+	]
+	tok[6 + kind] = 1.0
+	return tok
+
+
+func entity_observation() -> Array:
+	var tokens := []
+	var pos: Vector2 = agent.plane_position()
+	var y: float = agent.global_position.y
+	var r2 := ENTITY_RADIUS * ENTITY_RADIUS
+
+	var nearby_agents := []
 	for other in world.perceivable(self):
-		if other == self or abs(other.agent.global_position.y - y) > world.STAIR_VERTICAL_REACH:
+		if other == self or other.dormant or other.retired:
 			continue
-		var d2 = other.agent.plane_position().distance_squared_to(pos)
-		if d2 < NEIGHBOR_RADIUS * NEIGHBOR_RADIUS:
-			nearby.append([d2, other])
-	nearby.sort_custom(func(a, b): return a[0] < b[0])
+		if absf(other.agent.global_position.y - y) > world.STAIR_VERTICAL_REACH:
+			continue
+		var d2: float = other.agent.plane_position().distance_squared_to(pos)
+		if d2 <= r2:
+			nearby_agents.append([d2, other])
+	nearby_agents.sort_custom(func(a, b): return a[0] < b[0])
 	visible_neighbors.clear()
-	var seen = 0
-	for entry in nearby.slice(0, SIGHT_CHECKS):
+	for entry in nearby_agents.slice(0, SIGHT_CHECKS):
+		if visible_neighbors.size() >= MAX_AGENT_TOKENS:
+			break
 		if not in_sight(entry[1].agent):
 			continue
-		seen += 1
-		if visible_neighbors.size() < NEIGHBOR_COUNT:
-			visible_neighbors.append(entry[1])
-	var values = []
-	for k in NEIGHBOR_COUNT:
-		if k < visible_neighbors.size():
-			values.append_array(neighbor_features(visible_neighbors[k].agent, pos))
+		visible_neighbors.append(entry[1])
+		var other_body: CharacterBody3D = entry[1].agent
+		var rel_local := world_to_local(other_body.plane_position() - pos)
+		var rel_vel := Vector2(other_body.velocity.x - agent.velocity.x, other_body.velocity.z - agent.velocity.z)
+		tokens.append(make_token(rel_local, sqrt(entry[0]), world_to_local(rel_vel), 0))
+
+	if stair == null:
+		var nearby_doors := []
+		for d in nav_floor.doors:
+			var d2: float = d.center.distance_squared_to(pos)
+			if d2 <= r2:
+				nearby_doors.append([d2, d.center])
+		nearby_doors.sort_custom(func(a, b): return a[0] < b[0])
+		var door_added := 0
+		for entry in nearby_doors:
+			if door_added >= MAX_DOOR_TOKENS:
+				break
+			var pt: Vector2 = entry[1]
+			if not point_in_sight(pt, nav_floor.y):
+				continue
+			tokens.append(make_token(world_to_local(pt - pos), sqrt(entry[0]), Vector2.ZERO, 1))
+			door_added += 1
+
+	if nav.multifloor:
+		if stair != null:
+			var foot_pt: Vector2 = stair.foot_point
+			var dist := pos.distance_to(foot_pt)
+			if dist <= ENTITY_RADIUS:
+				tokens.append(make_token(world_to_local(foot_pt - pos), dist, Vector2.ZERO, 2))
 		else:
-			values.append_array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-	values.append(clamp(seen / CROWD_SCALE, 0.0, 1.0))
+			var nearby_stairs := []
+			for s in nav_floor.stairs_down:
+				if s.d_foot == INF:
+					continue
+				var in_b: bool = s.in_band(pos, floor_index, nav.STAIR_BAND_REACH, 0.2)
+				var pt: Vector2 = s.top_entry() if in_b else s.top_point
+				var d2 := pos.distance_squared_to(pt)
+				if d2 <= r2:
+					nearby_stairs.append([d2, pt, in_b, s.top_point])
+			nearby_stairs.sort_custom(func(a, b): return a[0] < b[0])
+			var stair_added := 0
+			for entry in nearby_stairs:
+				if stair_added >= MAX_STAIR_TOKENS:
+					break
+				var pt: Vector2 = entry[1]
+				var in_b: bool = entry[2]
+				var check_pt: Vector2 = entry[3]
+				if not in_b and not nav.line_clear(nav_floor, pos, check_pt) and not point_in_sight(check_pt, nav_floor.y):
+					continue
+				tokens.append(make_token(world_to_local(pt - pos), sqrt(entry[0]), Vector2.ZERO, 2))
+				stair_added += 1
+
+	if stair == null:
+		var seen := visible_exit(pos)
+		if seen.visible:
+			var ex_pos: Vector2 = seen.position
+			tokens.append(make_token(world_to_local(ex_pos - pos), seen.distance, Vector2.ZERO, 3))
+
+	var emit_sign := knowledge == Knowledge.FAMILIAR or (knowledge == Knowledge.PARTIAL and partial_sign_available)
+	if emit_sign:
+		var to_wp := route_waypoint(pos) - pos
+		if to_wp.length() > 0.05:
+			var dir := to_wp.normalized()
+			if knowledge == Knowledge.PARTIAL:
+				dir = dir.rotated(partial_angle_offset)
+			var local_dir := world_to_local(dir)
+			tokens.append(make_token(local_dir * SIGN_DISTANCE, SIGN_DISTANCE, Vector2.ZERO, 4))
+
+	var values := []
+	for j in ENTITY_SLOTS:
+		if j < tokens.size():
+			values.append_array(tokens[j])
+		else:
+			values.append_array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 	return values
 
 
-func neighbor_features(other: CharacterBody3D, pos: Vector2) -> Array:
-	var offset = (other.plane_position() - pos) / NEIGHBOR_RADIUS
-	var relative = (other.velocity - agent.velocity) / (agent.SPEED * RELATIVE_SPEED_SCALE)
-	var vx = clamp(other.velocity.x / agent.SPEED, -NORMAL_SPEED_OBS_MAX, NORMAL_SPEED_OBS_MAX)
-	var vz = clamp(other.velocity.z / agent.SPEED, -NORMAL_SPEED_OBS_MAX, NORMAL_SPEED_OBS_MAX)
-	return [1.0, offset.x, offset.y, clamp(relative.x, -1.0, 1.0), clamp(relative.z, -1.0, 1.0), vx, vz, 1.0 if other.fallen else 0.0]
+func proprio_observation() -> Array:
+	var vel_local := world_to_local(Vector2(agent.velocity.x, agent.velocity.z))
+	var spd: float = agent.current_speed()
+	var stair_prog := 0.0
+	if stair != null:
+		stair_prog = clampf(1.0 - stair.along(agent.plane_position()) / maxf(stair.run, 0.01), 0.0, 1.0)
+	var has_exits := not open_exits_on_floor().is_empty()
+	var on_ground := 1.0 if stair == null and has_exits else 0.0
+	var needs_stairs := 1.0 if stair == null and not has_exits else 0.0
+	return [
+		vel_local.x / RUN_SPEED_REF,
+		vel_local.y / RUN_SPEED_REF,
+		spd / RUN_SPEED_REF,
+		clampf(agent.stamina, 0.0, 1.0),
+		1.0 if agent.sprinting else 0.0,
+		1.0 if agent.exhausted else 0.0,
+		1.0 if agent.fallen else 0.0,
+		agent.recovery_fraction(),
+		1.0 if stair != null else 0.0,
+		stair_prog,
+		on_ground,
+		needs_stairs,
+		1.0 if agent.wall_contact else 0.0,
+		clampf(float(agent.agent_contacts) / 4.0, 0.0, 1.0),
+		float(prev_action[0]),
+		float(prev_action[1]),
+		float(prev_action[2]),
+	]
+
+
+func critic_observation() -> Array:
+	var pos: Vector2 = agent.plane_position()
+	var floor_dist: float
+	if stair != null:
+		floor_dist = pos.distance_to(stair.foot_point)
+	elif not open_exits_on_floor().is_empty():
+		floor_dist = nav.distance_at(nav_floor, pos)
+	else:
+		floor_dist = pos.distance_to(nav.nearest_target(nav_floor, pos))
+	var floor_dist_norm := clampf(floor_dist / DISTANCE_SCALE, 0.0, 4.0) if floor_dist < INF else 4.0
+	var full_dist: float = nav.building_distance(floor_index, pos, stair)
+	var full_dist_norm := clampf(full_dist / DISTANCE_SCALE, 0.0, 4.0) if full_dist < INF else 4.0
+	var to_wp := route_waypoint(pos) - pos
+	var wp_local := world_to_local(to_wp.normalized()) if to_wp.length() > 0.05 else Vector2.ZERO
+	var num_floors: int = nav.floors.size()
+	var floor_frac := float(floor_index) / float(num_floors - 1) if num_floors > 1 else 0.0
+	var floors_rem := float(floor_index) / float(maxi(num_floors - 1, 1)) if nav.multifloor else 0.0
+	var close_agents := 0
+	var y: float = agent.global_position.y
+	var r2 := CROWD_RADIUS * CROWD_RADIUS
+	for other in world.perceivable(self):
+		if other == self or other.dormant or other.retired:
+			continue
+		if absf(other.agent.global_position.y - y) > world.STAIR_VERTICAL_REACH:
+			continue
+		if other.agent.plane_position().distance_squared_to(pos) <= r2:
+			close_agents += 1
+	var time_left := clampf(1.0 - float(decision_steps) / float(maxi(max_steps, 1)), 0.0, 1.0)
+	var curr_frac := float(world.curriculum.level) / float(maxi(world.curriculum.max_level, 1))
+	return [
+		1.0,
+		floor_dist_norm,
+		full_dist_norm,
+		wp_local.x,
+		wp_local.y,
+		floor_frac,
+		floors_rem,
+		1.0 if stair != null else 0.0,
+		clampf(float(close_agents) / CROWD_SCALE, 0.0, 1.0),
+		time_left,
+		clampf(agent.stamina, 0.0, 1.0),
+		curr_frac,
+		1.0 if sees_exit() else 0.0,
+		1.0 if knowledge == Knowledge.FAMILIAR else 0.0,
+		1.0 if knowledge == Knowledge.PARTIAL else 0.0,
+		1.0 if knowledge == Knowledge.UNFAMILIAR else 0.0,
+	]
 
 
 func in_sight(other: CharacterBody3D) -> bool:
-	var lift = Vector3(0, RAY_LIFT, 0)
-	var mask = world.wall_mask(floor_index) | (world.stair_bit() if nav.multifloor else 0)
+	var lift := Vector3(0.0, RAY_LIFT, 0.0)
+	var mask: int = world.wall_mask(floor_index) | (world.stair_bit() if nav.multifloor else 0)
 	if stair != null:
 		mask = world.stair_bit() | world.wall_mask(stair.lo) | world.wall_mask(stair.hi)
-	var query = PhysicsRayQueryParameters3D.create(agent.global_position + lift, other.global_position + lift, mask)
+	var query := PhysicsRayQueryParameters3D.create(agent.global_position + lift, other.global_position + lift, mask)
+	return agent.get_world_3d().direct_space_state.intersect_ray(query).is_empty()
+
+
+func point_in_sight(target: Vector2, target_y: float) -> bool:
+	var from := agent.global_position + Vector3(0.0, RAY_LIFT, 0.0)
+	var to_full := Vector3(target.x, target_y + agent.HALF_HEIGHT + RAY_LIFT, target.y)
+	var diff := to_full - from
+	var length := diff.length()
+	if length < 0.25:
+		return true
+	var to := from + diff * ((length - 0.15) / length)
+	var mask: int = world.wall_mask(floor_index)
+	if stair != null:
+		mask = world.stair_bit() | world.wall_mask(stair.lo) | world.wall_mask(stair.hi)
+	var query := PhysicsRayQueryParameters3D.create(from, to, mask)
 	return agent.get_world_3d().direct_space_state.intersect_ray(query).is_empty()
 
 
 func sample_knowledge() -> void:
-	var total = FAMILIAR_CHANCE + PARTIAL_CHANCE + UNFAMILIAR_CHANCE
-	var roll = world.rng.randf() * total
+	var total := FAMILIAR_CHANCE + PARTIAL_CHANCE + UNFAMILIAR_CHANCE
+	var roll: float = world.rng.randf() * total
 	if roll < FAMILIAR_CHANCE:
 		knowledge = Knowledge.FAMILIAR
 	elif roll < FAMILIAR_CHANCE + PARTIAL_CHANCE:
@@ -574,78 +990,34 @@ func knowledge_name() -> String:
 
 func update_exit_targets() -> void:
 	exit_targets.clear()
-	for e in nav_floor.exits:
-		var idx = nav.cell_at(e)
+	for e in open_exits_on_floor():
+		var idx: int = nav.cell_at(e)
 		if idx >= 0 and nav_floor.free[idx] == 1:
 			exit_targets.append(e)
 		else:
-			var near = nav.nearest_walkable(nav_floor, e)
+			var near: int = nav.nearest_walkable(nav_floor, e)
 			exit_targets.append(nav.center(near) if near >= 0 else e)
 
 
 func visible_exit(pos: Vector2) -> Dictionary:
 	var best_pos := Vector2.ZERO
 	var best_dist := INF
-	if stair != null:
+	if stair != null or nav_floor == null:
 		return {"visible": false, "position": best_pos, "distance": best_dist}
-	for target in exit_targets:
-		var dist = pos.distance_to(target)
-		if dist <= EXIT_SIGHT_RADIUS and dist < best_dist and nav.line_clear(nav_floor, pos, target):
-			best_dist = dist
-			best_pos = target
+	var list := exit_targets if not exit_targets.is_empty() else open_exits_on_floor()
+	for target in list:
+		var dist := pos.distance_to(target)
+		if dist <= EXIT_SIGHT_RADIUS and dist < best_dist:
+			if nav.line_clear(nav_floor, pos, target) or point_in_sight(target, nav_floor.y):
+				best_dist = dist
+				best_pos = target
 	return {"visible": best_dist < INF, "position": best_pos, "distance": best_dist}
 
 
 func sees_exit() -> bool:
-	if nav_floor == null:
+	if nav_floor == null or dormant or retired:
 		return false
 	return visible_exit(agent.plane_position()).visible
-
-
-func route_observation() -> Array:
-	var pos = agent.plane_position()
-	var seen = visible_exit(pos)
-	var is_familiar = 1.0 if knowledge == Knowledge.FAMILIAR else 0.0
-	var is_partial = 1.0 if knowledge == Knowledge.PARTIAL else 0.0
-	var is_unfamiliar = 1.0 if knowledge == Knowledge.UNFAMILIAR else 0.0
-	var has_exit_dir = 0.0
-	var exit_dir = Vector2.ZERO
-	var has_exit_dist = 0.0
-	var exit_dist = 0.0
-	var has_waypoint = 0.0
-	var waypoint_dir = Vector2.ZERO
-	if knowledge == Knowledge.FAMILIAR:
-		var to_exit = route_target(pos) - pos
-		exit_dir = to_exit.normalized() if to_exit.length() > 0.05 else Vector2.ZERO
-		var d = nav.building_distance(floor_index, pos, stair)
-		var fallback = previous_distance if previous_distance < INF else 0.0
-		exit_dist = clamp((d if d < INF else fallback) / DISTANCE_SCALE, 0.0, 2.0)
-		var to_waypoint = route_waypoint(pos) - pos
-		waypoint_dir = to_waypoint.normalized() if to_waypoint.length() > 0.05 else exit_dir
-		has_exit_dir = 1.0
-		has_exit_dist = 1.0
-		has_waypoint = 1.0
-	elif seen.visible:
-		var to_seen = seen.position - pos
-		var seen_dir = to_seen.normalized() if to_seen.length() > 0.05 else Vector2.ZERO
-		has_exit_dir = 1.0
-		exit_dir = seen_dir
-		has_exit_dist = 1.0
-		exit_dist = clamp(seen.distance / DISTANCE_SCALE, 0.0, 2.0)
-		has_waypoint = 1.0
-		waypoint_dir = seen_dir
-	elif knowledge == Knowledge.PARTIAL:
-		var to_exit = route_target(pos) - pos
-		var raw_dir = to_exit.normalized() if to_exit.length() > 0.05 else Vector2.ZERO
-		has_exit_dir = 1.0
-		exit_dir = raw_dir.rotated(partial_angle_offset)
-	return [
-		is_familiar, is_partial, is_unfamiliar,
-		has_exit_dir, exit_dir.x, exit_dir.y,
-		has_exit_dist, exit_dist,
-		has_waypoint, waypoint_dir.x, waypoint_dir.y,
-		1.0 if seen.visible else 0.0,
-	]
 
 
 func route_target(pos: Vector2) -> Vector2:
@@ -658,103 +1030,87 @@ func route_waypoint(pos: Vector2) -> Vector2:
 	return nav.route_waypoint(floor_index, pos, stair, WAYPOINT_CELLS)
 
 
-func visible_stairs(pos: Vector2) -> Dictionary:
-	var best = {"visible": false, "direction": Vector2.ZERO, "distance": 0.0}
-	if stair != null:
-		best.visible = true
-		best.direction = -stair.u
-		best.distance = stair.along(pos) + stair.foot
-		return best
-	var best_dist = INF
-	for s in nav_floor.stairs_down:
-		if s.d_foot == INF:
-			continue
-		var target = s.top_point
-		var dist = pos.distance_to(target)
-		if dist > EXIT_SIGHT_RADIUS or dist >= best_dist:
-			continue
-		if s.in_band(pos, floor_index, nav.STAIR_BAND_REACH, 0.0):
-			target = s.top_entry()
-		elif not nav.line_clear(nav_floor, pos, target):
-			continue
-		best_dist = dist
-		var offset = target - pos
-		best.visible = true
-		best.direction = offset.normalized() if offset.length() > 0.05 else -s.u
-		best.distance = offset.length() if target != s.top_point else dist
-	return best
-
-
-func floor_observation() -> Array:
-	var levels = max(nav.floors.size() - 1, 1)
-	var values = [1.0 if nav.multifloor else 0.0, float(floor_index) / levels]
-	if stair != null:
-		var climb = Vector2(agent.velocity.x, agent.velocity.z).dot(stair.u) / (agent.SPEED * agent.STAIR_SPEED * STAIR_VERTICAL_SCALE)
-		values.append_array([1.0, clamp(climb, -1.0, 1.0), clamp(stair.along(agent.plane_position()) / stair.run, 0.0, 1.0)])
-	else:
-		values.append_array([0.0, 0.0, 0.0])
-	if not nav.multifloor:
-		values.append_array([0.0, 0.0, 0.0, 0.0])
-		return values
-	var seen = visible_stairs(agent.plane_position())
-	values.append_array([1.0 if seen.visible else 0.0, seen.direction.x, seen.direction.y, clamp(seen.distance / DISTANCE_SCALE, 0.0, 2.0)])
-	return values
-
-
 func on_stairs_text() -> String:
 	if stair == null:
 		return ""
-	var climb = Vector2(agent.velocity.x, agent.velocity.z).dot(stair.u)
-	var heading = "down" if climb < -0.05 else "up" if climb > 0.05 else "standing"
+	var climb: float = Vector2(agent.velocity.x, agent.velocity.z).dot(stair.u)
+	var heading := "down" if climb < -0.05 else "up" if climb > 0.05 else "standing"
 	return "on stairs %d-%d (%s)" % [stair.lo + 1, stair.hi + 1, heading]
 
 
-func self_observation() -> Array:
-	var door = current_door if current_door >= 0 else last_door
-	return [
-		agent.velocity.x / agent.SPEED,
-		agent.velocity.z / agent.SPEED,
-		1.0 if current_door >= 0 else 0.0,
-		clamp((room_visits.get(current_room, 1) - 1) / MAX_ROOM_VISITS, 0.0, 1.0),
-		clamp(door_passes.get(door, 0) / MAX_DOOR_PASSES, 0.0, 1.0),
-		clamp(1.0 - float(decision_steps) / max_steps, 0.0, 1.0),
-		1.0 if visited_cells.get(visit_key, 0) > 1 else 0.0,
-		clamp(agent.max_speed / agent.SPEED, 0.0, NORMAL_SPEED_OBS_MAX),
-		1.0 if agent.fallen else 0.0,
-		agent.recovery_fraction(),
-	]
+func stamina_text() -> String:
+	var pct := roundi(agent.stamina * 100.0)
+	var state := "fallen" if agent.fallen else "exhausted" if agent.exhausted else "sprinting" if agent.sprinting else "walking" if agent.current_speed() > 0.25 else "idle"
+	return "%d%% (%s)" % [pct, state]
 
 
 func get_reward() -> float:
+	if dormant or retired:
+		return 0.0
 	return reward
 
 
 func get_action_space() -> Dictionary:
-	return {"move": {"size": 2, "action_type": "continuous"}}
+	return {"move": {"size": 3, "action_type": "continuous"}}
 
 
 func set_action(action) -> void:
 	if retired:
 		agent.requested_movement = Vector2.ZERO
+		agent.sprint_intent = false
+		return
+	if dormant:
+		awaiting_decision = false
+		agent.requested_movement = Vector2.ZERO
+		agent.sprint_intent = false
+		prev_action = [0.0, 0.0, 0.0]
+		decision_steps += 1
+		if not world.drill and decision_steps >= max_steps:
+			finish_dormant()
 		return
 	if not begin_decision():
 		agent.requested_movement = Vector2.ZERO
+		agent.sprint_intent = false
 		return
 	var move = action["move"]
-	agent.requested_movement = Vector2(clamp(move[0], -1.0, 1.0), clamp(move[1], -1.0, 1.0))
+	var a0 := clampf(float(move[0]), -1.0, 1.0)
+	var a1 := clampf(float(move[1]), -1.0, 1.0)
+	var a2 := clampf(float(move[2]), -1.0, 1.0) if move.size() >= 3 else 0.0
+	prev_action = [a0, a1, a2]
+	var local_dir := Vector2(a0, a1).limit_length(1.0)
+	agent.requested_movement = to_world(local_dir)
+	agent.sprint_intent = a2 > 0.0
+
+
+func policy_action(policy) -> Array:
+	if policy == null or dormant or retired:
+		return [0.0, 0.0, 0.0]
+	var obs: Array = get_obs()["obs"]
+	if policy.is_recurrent():
+		if policy_state.is_empty():
+			policy_state = policy.initial_state()
+		var res: Dictionary = policy.step(obs, policy_state)
+		policy_state = res["state"]
+		return res["action"]
+	return policy.act(obs)
 
 
 func guide_action() -> Array:
-	var pos = agent.plane_position()
-	var to_waypoint = route_waypoint(pos) - pos
-	var dir = to_waypoint.normalized() if to_waypoint.length() > 0.05 else Vector2.ZERO
-	return [dir.x, dir.y]
+	if dormant or retired or agent.fallen:
+		return [0.0, 0.0, 0.0]
+	var pos: Vector2 = agent.plane_position()
+	var to_waypoint := route_waypoint(pos) - pos
+	var world_dir := to_waypoint.normalized() if to_waypoint.length() > 0.05 else Vector2.ZERO
+	var local_dir := world_to_local(world_dir)
+	var dist: float = nav.building_distance(floor_index, pos, stair)
+	var want_sprint: bool = stair == null and dist > 4.0 and dist < INF and agent.stamina > 0.5 and not agent.exhausted and world_dir != Vector2.ZERO
+	return [clampf(local_dir.x, -1.0, 1.0), clampf(local_dir.y, -1.0, 1.0), 1.0 if want_sprint else -1.0]
 
 
 func success_rate() -> float:
 	if history.is_empty():
 		return 0.0
-	var sum = 0.0
+	var sum := 0.0
 	for h in history:
 		sum += 1.0 if h else 0.0
 	return sum / history.size()
@@ -763,6 +1119,10 @@ func success_rate() -> float:
 func get_info() -> Dictionary:
 	if world == null:
 		return {}
+	var bpath = world.get("building_path")
+	if bpath == null or str(bpath) == "":
+		bpath = world.loader.source if world.loader != null else ""
+	var is_active := finished_active if done else (not dormant and not retired)
 	var info := {
 		"floor": (finished_floor if done else floor_index) + 1,
 		"start_floor": (finished_start_floor if done else start_floor) + 1,
@@ -782,6 +1142,9 @@ func get_info() -> Dictionary:
 		"curriculum_level": world.curriculum.level,
 		"curriculum_max": world.curriculum.max_level,
 		"process_success_rate": world.curriculum.success_rate(),
+		"active": is_active,
+		"stamina": agent.stamina,
+		"building": str(bpath),
 	}
 	if world.drill:
 		info["drill"] = true

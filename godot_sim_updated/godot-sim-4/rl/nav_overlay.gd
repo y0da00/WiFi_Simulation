@@ -9,6 +9,7 @@ const AGENT_RAY_COLOR = Color(1.0, 0.2, 0.8, 0.8)
 const DOOR_COLORS = [Color(0.6, 0.6, 0.6, 0.35), Color(1.0, 0.85, 0.1, 0.8), Color(1.0, 0.15, 0.1, 0.9)]
 const LIFT = 0.04
 const STAIR_COLOR = Color(1.0, 0.6, 0.15)
+const BLOCKED_COLOR = Color(1.0, 0.12, 0.1)
 
 var world
 var nav
@@ -37,6 +38,8 @@ func setup(w) -> void:
 		floor_nodes.append(node)
 		for e in f.exits:
 			add_exit_marker(node, Vector3(e.x, f.y, e.y))
+		for e in f.blocked_exits:
+			add_blocked_marker(node, Vector3(e.x, f.y, e.y))
 		if nav.multifloor:
 			for st in f.stairs_down:
 				add_stair_marker(node, Vector3(st.top_point.x, f.y, st.top_point.y))
@@ -106,6 +109,18 @@ func add_exit_marker(parent: Node3D, at: Vector3) -> void:
 	label.pixel_size = 0.006
 	label.position = at + Vector3(0, 2.4, 0)
 	parent.add_child(label)
+
+
+func add_blocked_marker(parent: Node3D, at: Vector3) -> void:
+	var ring = MeshInstance3D.new()
+	var disc = CylinderMesh.new()
+	disc.top_radius = 0.55
+	disc.bottom_radius = 0.55
+	disc.height = 0.04
+	ring.mesh = disc
+	ring.material_override = unshaded(Color(BLOCKED_COLOR, 0.75))
+	ring.position = at + Vector3(0, LIFT, 0)
+	parent.add_child(ring)
 
 
 func add_stair_marker(parent: Node3D, at: Vector3) -> void:

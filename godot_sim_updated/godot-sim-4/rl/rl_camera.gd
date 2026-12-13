@@ -58,6 +58,11 @@ func follow(node: Node3D) -> void:
 	following = true
 
 
+func focus_height(y: float) -> void:
+	following = false
+	pivot.y = y
+
+
 func view_basis() -> Basis:
 	return Basis.from_euler(Vector3(deg_to_rad(TOP_DOWN_PITCH if top_down else pitch), deg_to_rad(yaw), 0.0))
 
@@ -86,7 +91,7 @@ func _process(_delta: float) -> void:
 			move -= flat_forward()
 		if Input.is_physical_key_pressed(KEY_D):
 			move += flat_right()
-		if Input.is_physical_key_pressed(KEY_A):
+		if Input.is_physical_key_pressed(KEY_A) and orbiting:
 			move -= flat_right()
 		if Input.is_physical_key_pressed(KEY_E):
 			move += Vector3.UP

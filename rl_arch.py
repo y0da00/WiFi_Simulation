@@ -1,0 +1,416 @@
+import json
+import os
+
+import torch
+import torch.nn as nn
+from torch.distributions import Normal
+
+OBS_SIZE = 269
+ACTION_SIZE = 3
+RAYS = 24
+RAY_CHANNELS = 5
+ENTITIES = 12
+ENTITY_FEATURES = 11
+PROPRIO = 17
+HIDDEN = 96
+GEO_DIM = 64
+ENT_DIM = 64
+PHI_DIM = 32
+CONV_CHANNELS = 16
+CORE_IN = GEO_DIM + ENT_DIM + PROPRIO
+CRITIC_SIZE = 16
+CRITIC_IN = CORE_IN + CRITIC_SIZE
+CLIP_OBS = 10.0
+RAY_END = RAYS * RAY_CHANNELS
+ENT_END = RAY_END + ENTITIES * ENTITY_FEATURES
+LOG_STD_MIN = -5.0
+LOG_STD_MAX = 2.0
+RMS_COUNT_CAP = 100000.0
+
+if RAY_END != 120 or ENT_END != 252 or OBS_SIZE - ENT_END != PROPRIO:
+    raise RuntimeError("actor observation layout is not 120 + 132 + 17")
+if CORE_IN != 145 or CRITIC_IN != 161 or CONV_CHANNELS * RAYS != 384:
+    raise RuntimeError("encoder widths do not match the export contract")
+if 3 * HIDDEN != 288:
+    raise RuntimeError("gru gate width is not 288")
+
+
+def _ortho(module, gain):
+    if isinstance(module, nn.Linear):
+        nn.init.orthogonal_(module.weight, gain)
+        nn.init.zeros_(module.bias)
+    elif isinstance(module, nn.Conv1d):
+        nn.init.orthogonal_(module.weight, gain)
+        nn.init.zeros_(module.bias)
+
+
+class RunningMeanStd(nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.clip = CLIP_OBS
+        self.register_buffer("mean", torch.zeros(size))
+        self.register_buffer("var", torch.ones(size))
+        self.register_buffer("std", torch.ones(size))
+        self.register_buffer("count", torch.tensor(1e-4))
+
+    def deviation(self):
+        return self.std
+
+    def normalize(self, x):
+        return torch.clamp((x - self.mean) / self.std, -self.clip, self.clip)
+
+    @torch.no_grad()
+    def update(self, x, mask=None):
+        flat = x.detach().reshape(-1, x.shape[-1]).to(dtype=self.mean.dtype)
+        if mask is not None:
+            keep = mask.reshape(-1) > 0.5
+            if int(keep.sum().item()) == 0:
+                return
+            flat = flat[keep]
+        if flat.shape[0] == 0:
+            return
+        batch_mean = flat.mean(dim=0)
+        batch_var = flat.var(dim=0, unbiased=False)
+        self._update_moments(batch_mean, batch_var, int(flat.shape[0]))
+
+    def _update_moments(self, batch_mean, batch_var, batch_count):
+        count = self.count
+        delta = batch_mean - self.mean
+        total = count + batch_count
+        new_mean = self.mean + delta * batch_count / total
+        m_a = self.var * count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + delta.pow(2) * count * batch_count / total
+        self.mean.copy_(new_mean)
+        self.var.copy_((m2 / total).clamp(min=1e-8))
+        self.std.copy_(torch.sqrt(self.var))
+        capped = float(total) if float(total) < RMS_COUNT_CAP else RMS_COUNT_CAP
+        self.count.fill_(capped)
+
+
+class GeometryEncoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv1d(RAY_CHANNELS, CONV_CHANNELS, kernel_size=5, padding=2, padding_mode="circular")
+        self.conv2 = nn.Conv1d(CONV_CHANNELS, CONV_CHANNELS, kernel_size=5, padding=2, padding_mode="circular")
+        self.fc = nn.Linear(CONV_CHANNELS * RAYS, GEO_DIM)
+        _ortho(self.conv1, 2.0 ** 0.5)
+        _ortho(self.conv2, 2.0 ** 0.5)
+        _ortho(self.fc, 2.0 ** 0.5)
+
+    def forward(self, rays):
+        x = torch.relu(self.conv1(rays))
+        x = torch.relu(self.conv2(x))
+        x = x.contiguous().reshape(x.shape[0], CONV_CHANNELS * RAYS)
+        return torch.relu(self.fc(x))
+
+
+class EntityEncoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.phi1 = nn.Linear(ENTITY_FEATURES, PHI_DIM)
+        self.phi2 = nn.Linear(PHI_DIM, PHI_DIM)
+        self.rho = nn.Linear(PHI_DIM * 2, ENT_DIM)
+        _ortho(self.phi1, 2.0 ** 0.5)
+        _ortho(self.phi2, 2.0 ** 0.5)
+        _ortho(self.rho, 2.0 ** 0.5)
+
+    def forward(self, tokens, mask):
+        h = torch.relu(self.phi1(tokens))
+        h = torch.relu(self.phi2(h))
+        mask_f = mask.to(dtype=h.dtype).unsqueeze(-1)
+        count = mask_f.sum(dim=1).clamp(min=1.0)
+        mean = (h * mask_f).sum(dim=1) / count
+        filled = h.masked_fill(~mask.unsqueeze(-1), -1.0e9)
+        maxv = filled.max(dim=1).values
+        none = ~mask.any(dim=1, keepdim=True)
+        mean = torch.where(none, torch.zeros_like(mean), mean)
+        maxv = torch.where(none, torch.zeros_like(maxv), maxv)
+        pooled = torch.cat([mean, maxv], dim=-1)
+        return torch.relu(self.rho(pooled))
+
+
+def _init_gru(gru):
+    for name, param in gru.named_parameters():
+        if "weight" in name:
+            nn.init.orthogonal_(param)
+        elif "bias" in name:
+            nn.init.zeros_(param)
+
+
+class EvacActorCritic(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.obs_rms = RunningMeanStd(OBS_SIZE)
+        self.actor_geo = GeometryEncoder()
+        self.actor_ent = EntityEncoder()
+        self.actor_gru = nn.GRU(CORE_IN, HIDDEN, batch_first=True)
+        self.actor_fc1 = nn.Linear(HIDDEN, GEO_DIM)
+        self.actor_fc2 = nn.Linear(GEO_DIM, ACTION_SIZE)
+        self.log_std = nn.Parameter(torch.full((ACTION_SIZE,), -0.5))
+        self.critic_obs_rms = RunningMeanStd(OBS_SIZE)
+        self.critic_priv_rms = RunningMeanStd(CRITIC_SIZE)
+        self.critic_geo = GeometryEncoder()
+        self.critic_ent = EntityEncoder()
+        self.critic_gru = nn.GRU(CRITIC_IN, HIDDEN, batch_first=True)
+        self.value_fc1 = nn.Linear(HIDDEN, GEO_DIM)
+        self.value_fc2 = nn.Linear(GEO_DIM, 1)
+        _init_gru(self.actor_gru)
+        _init_gru(self.critic_gru)
+        _ortho(self.actor_fc1, 5.0 / 3.0)
+        _ortho(self.actor_fc2, 0.01)
+        _ortho(self.value_fc1, 5.0 / 3.0)
+        _ortho(self.value_fc2, 1.0)
+
+    def std(self):
+        return self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).exp()
+
+    def action_dist(self, mean):
+        return Normal(mean, self.std().expand_as(mean))
+
+    def _encode(self, normed, raw, geo, ent):
+        lead = normed.shape[:-1]
+        flat_n = normed.reshape(-1, OBS_SIZE)
+        flat_r = raw.reshape(-1, OBS_SIZE)
+        rays = flat_n[:, :RAY_END].reshape(-1, RAYS, RAY_CHANNELS).transpose(1, 2).contiguous()
+        tokens = flat_n[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)
+        valid = flat_r[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)[:, :, 0] > 0.5
+        proprio = flat_n[:, ENT_END:]
+        feat = torch.cat([geo(rays), ent(tokens, valid), proprio], dim=-1)
+        return feat.reshape(*lead, CORE_IN)
+
+    def actor_features(self, obs):
+        if obs.shape[-1] != OBS_SIZE:
+            raise ValueError(f"expected obs {OBS_SIZE}, got {obs.shape[-1]}")
+        return self._encode(self.obs_rms.normalize(obs), obs, self.actor_geo, self.actor_ent)
+
+    def critic_features(self, obs, critic):
+        if obs.shape[-1] != OBS_SIZE:
+            raise ValueError(f"expected obs {OBS_SIZE}, got {obs.shape[-1]}")
+        if critic.shape[-1] != CRITIC_SIZE:
+            raise ValueError(f"expected critic {CRITIC_SIZE}, got {critic.shape[-1]}")
+        style = self._encode(self.critic_obs_rms.normalize(obs), obs, self.critic_geo, self.critic_ent)
+        priv = self.critic_priv_rms.normalize(critic)
+        return torch.cat([style, priv], dim=-1)
+
+    def actor_head(self, hidden):
+        return self.actor_fc2(torch.tanh(self.actor_fc1(hidden)))
+
+    def value_head(self, hidden):
+        return self.value_fc2(torch.tanh(self.value_fc1(hidden))).squeeze(-1)
+
+    def _gru_loop(self, gru, feat, hidden, head, dones):
+        if hidden.shape[0] != feat.shape[0] or hidden.shape[-1] != HIDDEN:
+            raise ValueError("hidden state does not match the batch")
+        self_flat = getattr(gru, "flatten_parameters", None)
+        if self_flat is not None:
+            gru.flatten_parameters()
+        outputs = []
+        h = hidden
+        for t in range(feat.shape[1]):
+            _y, hn = gru(feat[:, t:t + 1, :].contiguous(), h.unsqueeze(0).contiguous())
+            h = hn.squeeze(0)
+            outputs.append(head(h))
+            if dones is not None:
+                h = h * (1.0 - dones[:, t]).unsqueeze(-1)
+        stacked = torch.stack(outputs, dim=1)
+        return stacked, h
+
+    def actor_sequence(self, obs, hidden, dones=None):
+        feat = self.actor_features(obs)
+        if dones is not None:
+            dones = dones.to(dtype=feat.dtype)
+        return self._gru_loop(self.actor_gru, feat, hidden, self.actor_head, dones)
+
+    def critic_sequence(self, obs, critic, hidden, dones=None):
+        feat = self.critic_features(obs, critic)
+        if dones is not None:
+            dones = dones.to(dtype=feat.dtype)
+        return self._gru_loop(self.critic_gru, feat, hidden, self.value_head, dones)
+
+    def actor_step(self, obs, hidden):
+        mean, h_new = self.actor_sequence(obs.unsqueeze(1), hidden, None)
+        return mean.squeeze(1), h_new
+
+    def critic_step(self, obs, critic, hidden):
+        value, h_new = self.critic_sequence(obs.unsqueeze(1), critic.unsqueeze(1), hidden, None)
+        return value.squeeze(1), h_new
+
+    def act(self, obs, hidden, deterministic=True):
+        mean, h_new = self.actor_step(obs, hidden)
+        if deterministic:
+            raw = mean
+        else:
+            raw = self.action_dist(mean).sample()
+        return raw.clamp(-1.0, 1.0), h_new
+
+    def initial_hidden(self, batch, device=None, dtype=None):
+        device = self.log_std.device if device is None else device
+        dtype = self.log_std.dtype if dtype is None else dtype
+        actor = torch.zeros(batch, HIDDEN, device=device, dtype=dtype)
+        critic = torch.zeros(batch, HIDDEN, device=device, dtype=dtype)
+        return actor, critic
+
+
+def _lists(tensor):
+    return tensor.detach().float().cpu().tolist()
+
+
+def _load_into(param, values):
+    loaded = torch.tensor(values, dtype=param.dtype, device=param.device)
+    if tuple(loaded.shape) != tuple(param.shape):
+        raise ValueError(f"json tensor shape {tuple(loaded.shape)} != parameter {tuple(param.shape)}")
+    param.data.copy_(loaded)
+
+
+def export_actor_json(model, path):
+    geo = model.actor_geo
+    ent = model.actor_ent
+    gru = model.actor_gru
+    payload = {
+        "format": "evac_recurrent_v1",
+        "obs_size": OBS_SIZE,
+        "action_size": ACTION_SIZE,
+        "rays": RAYS,
+        "ray_channels": RAY_CHANNELS,
+        "entities": ENTITIES,
+        "entity_features": ENTITY_FEATURES,
+        "proprio": PROPRIO,
+        "hidden_size": HIDDEN,
+        "obs_norm": {
+            "mean": _lists(model.obs_rms.mean),
+            "std": _lists(model.obs_rms.deviation()),
+            "clip": float(model.obs_rms.clip),
+        },
+        "geometry": {
+            "conv": [
+                {
+                    "weight": _lists(geo.conv1.weight),
+                    "bias": _lists(geo.conv1.bias),
+                    "kernel": 5,
+                    "activation": "relu",
+                },
+                {
+                    "weight": _lists(geo.conv2.weight),
+                    "bias": _lists(geo.conv2.bias),
+                    "kernel": 5,
+                    "activation": "relu",
+                },
+            ],
+            "linear": {
+                "weight": _lists(geo.fc.weight),
+                "bias": _lists(geo.fc.bias),
+                "activation": "relu",
+            },
+        },
+        "entity": {
+            "phi": [
+                {
+                    "weight": _lists(ent.phi1.weight),
+                    "bias": _lists(ent.phi1.bias),
+                    "activation": "relu",
+                },
+                {
+                    "weight": _lists(ent.phi2.weight),
+                    "bias": _lists(ent.phi2.bias),
+                    "activation": "relu",
+                },
+            ],
+            "rho": {
+                "weight": _lists(ent.rho.weight),
+                "bias": _lists(ent.rho.bias),
+                "activation": "relu",
+            },
+        },
+        "core": {
+            "type": "gru",
+            "input_size": CORE_IN,
+            "hidden_size": HIDDEN,
+            "weight_ih": _lists(gru.weight_ih_l0),
+            "weight_hh": _lists(gru.weight_hh_l0),
+            "bias_ih": _lists(gru.bias_ih_l0),
+            "bias_hh": _lists(gru.bias_hh_l0),
+        },
+        "actor": [
+            {
+                "weight": _lists(model.actor_fc1.weight),
+                "bias": _lists(model.actor_fc1.bias),
+                "activation": "tanh",
+            },
+            {
+                "weight": _lists(model.actor_fc2.weight),
+                "bias": _lists(model.actor_fc2.bias),
+                "activation": "",
+            },
+        ],
+    }
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w") as handle:
+        json.dump(payload, handle)
+        handle.write("\n")
+    return payload
+
+
+def load_actor_json(path, device="cpu"):
+    with open(path, "r") as handle:
+        data = json.load(handle)
+    if data.get("format") != "evac_recurrent_v1":
+        raise ValueError(f"{path} is not an evac_recurrent_v1 actor export")
+    for key, expected in (
+        ("obs_size", OBS_SIZE),
+        ("action_size", ACTION_SIZE),
+        ("rays", RAYS),
+        ("ray_channels", RAY_CHANNELS),
+        ("entities", ENTITIES),
+        ("entity_features", ENTITY_FEATURES),
+        ("proprio", PROPRIO),
+        ("hidden_size", HIDDEN),
+    ):
+        if int(data[key]) != expected:
+            raise ValueError(f"{path} field {key} is {data[key]}, expected {expected}")
+    if data["core"].get("type") != "gru" or int(data["core"]["input_size"]) != CORE_IN:
+        raise ValueError(f"{path} gru core does not match the contract")
+    model = EvacActorCritic()
+    _load_into(model.actor_geo.conv1.weight, data["geometry"]["conv"][0]["weight"])
+    _load_into(model.actor_geo.conv1.bias, data["geometry"]["conv"][0]["bias"])
+    _load_into(model.actor_geo.conv2.weight, data["geometry"]["conv"][1]["weight"])
+    _load_into(model.actor_geo.conv2.bias, data["geometry"]["conv"][1]["bias"])
+    _load_into(model.actor_geo.fc.weight, data["geometry"]["linear"]["weight"])
+    _load_into(model.actor_geo.fc.bias, data["geometry"]["linear"]["bias"])
+    _load_into(model.actor_ent.phi1.weight, data["entity"]["phi"][0]["weight"])
+    _load_into(model.actor_ent.phi1.bias, data["entity"]["phi"][0]["bias"])
+    _load_into(model.actor_ent.phi2.weight, data["entity"]["phi"][1]["weight"])
+    _load_into(model.actor_ent.phi2.bias, data["entity"]["phi"][1]["bias"])
+    _load_into(model.actor_ent.rho.weight, data["entity"]["rho"]["weight"])
+    _load_into(model.actor_ent.rho.bias, data["entity"]["rho"]["bias"])
+    _load_into(model.actor_gru.weight_ih_l0, data["core"]["weight_ih"])
+    _load_into(model.actor_gru.weight_hh_l0, data["core"]["weight_hh"])
+    _load_into(model.actor_gru.bias_ih_l0, data["core"]["bias_ih"])
+    _load_into(model.actor_gru.bias_hh_l0, data["core"]["bias_hh"])
+    _load_into(model.actor_fc1.weight, data["actor"][0]["weight"])
+    _load_into(model.actor_fc1.bias, data["actor"][0]["bias"])
+    _load_into(model.actor_fc2.weight, data["actor"][1]["weight"])
+    _load_into(model.actor_fc2.bias, data["actor"][1]["bias"])
+    norm = data["obs_norm"]
+    mean = torch.tensor(norm["mean"], dtype=torch.float32)
+    std = torch.tensor(norm["std"], dtype=torch.float32)
+    if mean.numel() != OBS_SIZE or std.numel() != OBS_SIZE:
+        raise ValueError("obs_norm length is not 269")
+    model.obs_rms.mean.copy_(mean)
+    model.obs_rms.std.copy_(std.clamp(min=1e-8))
+    model.obs_rms.var.copy_(model.obs_rms.std.pow(2))
+    model.obs_rms.count.fill_(RMS_COUNT_CAP)
+    model.obs_rms.clip = float(norm.get("clip", CLIP_OBS))
+    model.to(device)
+    model.eval()
+    return model
+
+
+def is_actor_parameter(name):
+    return name == "log_std" or name.startswith("actor_")
+
+
+def is_critic_parameter(name):
+    return name.startswith("critic_") or name.startswith("value_")
