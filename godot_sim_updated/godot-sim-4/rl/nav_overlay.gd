@@ -41,8 +41,8 @@ func setup(w) -> void:
 		for e in f.blocked_exits:
 			add_blocked_marker(node, Vector3(e.x, f.y, e.y))
 		if nav.multifloor:
-			for st in f.stairs_down:
-				add_stair_marker(node, Vector3(st.top_point.x, f.y, st.top_point.y))
+			for st in f.stairs_out:
+				add_stair_marker(node, Vector3(st.src_point().x, f.y, st.src_point().y))
 		for d in f.doors:
 			var marker = MeshInstance3D.new()
 			var disc = CylinderMesh.new()
@@ -260,14 +260,14 @@ func route_points(controller) -> Array:
 	var stair = controller.stair
 	if stair == null:
 		var band = nav.stair_band(controller.floor_index, pos) if nav.multifloor else null
-		if band != null and band.hi == controller.floor_index:
+		if band != null and band.src() == controller.floor_index:
 			stair = band
 	if stair != null:
 		result.append(controller.agent.global_position - Vector3(0, controller.agent.HALF_HEIGHT - lift, 0))
-		var start_x = clamp(stair.along(pos), 0.0, stair.run) if controller.stair != null else stair.run
+		var start_x = clamp(stair.along(pos), 0.0, stair.run) if controller.stair != null else stair.src_x()
 		append_stair(result, stair, lift, start_x)
-		f = nav.floors[stair.lo]
-		pos = stair.foot_point
+		f = nav.floors[stair.dst()]
+		pos = stair.dst_point()
 	var current = f
 	for hop in nav.floors.size():
 		var points = nav.route(current, pos)
@@ -277,20 +277,20 @@ func route_points(controller) -> Array:
 			break
 		var last = points[points.size() - 1]
 		var next = null
-		for s in current.stairs_down:
+		for s in current.stairs_out:
 			if s.d_foot < INF and s.in_band(last, current.index, nav.STAIR_BAND_REACH, nav.STAIR_BAND_PAD):
 				next = s
 		if next == null:
 			break
-		append_stair(result, next, lift, next.run)
-		current = nav.floors[next.lo]
-		pos = next.foot_point
+		append_stair(result, next, lift, next.src_x())
+		current = nav.floors[next.dst()]
+		pos = next.dst_point()
 	return result
 
 
 func append_stair(result: Array, s, lift: float, start_x := -1.0) -> void:
-	var xs = [start_x if start_x >= 0.0 else s.run, 0.0]
+	var xs = [start_x if start_x >= 0.0 else s.src_x(), s.dst_x()]
 	for x in xs:
 		var p = s.point(x, 0.0)
 		result.append(Vector3(p.x, s.height_at(x) + lift, p.y))
-	result.append(Vector3(s.foot_point.x, s.z0 + lift, s.foot_point.y))
+	result.append(Vector3(s.dst_point().x, s.dst_y() + lift, s.dst_point().y))

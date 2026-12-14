@@ -5,6 +5,7 @@ const HudScript = preload("res://rl/rl_hud.gd")
 const OverlayScript = preload("res://rl/nav_overlay.gd")
 const Rewards = preload("res://rl/evac_rewards.gd")
 const MeshBuilder = preload("res://rl/mesh_builder.gd")
+const ControlsScript = preload("res://rl/viewer_controls.gd")
 
 const SPEEDS = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
 const REFRESH_SECONDS = 0.1
@@ -21,14 +22,14 @@ const HELP_TEXT = """CONTROLS (F1 hide)
 Camera
   W/S/D, RMB+A   fly (Shift faster)
   E / Q          up / down
-  RMB / MMB      orbit / pan
+  RMB / Shift+RMB orbit / pan
   Wheel          zoom
   F follow   R reset   T top-down
 Agents & Floors
   Tab / N        next agent (Shift back)
   Click          select agent
   A + Click      place agent (Shift+A all)
-  Del / X        remove agent
+  MMB / Del / X  remove agent
   1-9            show floor
   PgUp / PgDn    floor up / down (or HUD)
   0 / Follow     floor follows agent
@@ -43,6 +44,7 @@ var world
 var camera
 var hud
 var overlay
+var controls
 var building_node: Node3D
 var visuals := {}
 var selected := 0
@@ -85,11 +87,10 @@ func setup(w) -> void:
 		{"label": "exit frame", "color": world.EXIT_GREEN},
 		{"label": "blocked exit", "color": world.BLOCKED_RED},
 	])
-	hud.floor_up_pressed.connect(on_floor_up)
-	hud.floor_down_pressed.connect(on_floor_down)
-	hud.floor_top_pressed.connect(on_floor_top)
-	hud.floor_bottom_pressed.connect(on_floor_bottom)
-	hud.floor_follow_pressed.connect(on_floor_follow)
+	controls = ControlsScript.new()
+	controls.name = "ViewerControls"
+	add_child(controls)
+	controls.setup(self, camera, hud, true)
 	world.world_rebuilt.connect(on_world_rebuilt)
 	if world.drill:
 		seen_drill = world.drill_serial
@@ -185,57 +186,52 @@ func show_floor(index: int) -> void:
 	world.set_decor_floor(shown_floor)
 	for c in world.controllers:
 		c.agent.visible = agent_shown(c)
-	if hud != null:
+	if controls != null:
+		controls.sync_floor(shown_floor, auto_floor)
+	elif hud != null:
 		hud.set_floor_info(shown_floor, count, auto_floor)
 
 
-func goto_floor(index: int) -> void:
+func get_floor_count() -> int:
+	if world == null or world.loader == null:
+		return 0
+	return world.loader.levels.size()
+
+
+func floor_height(index: int) -> float:
 	if world == null or world.loader == null or world.loader.levels.is_empty():
-		return
+		return 0.0
+	return world.loader.levels[clampi(index, 0, world.loader.levels.size() - 1)]
+
+
+func apply_floor(index: int) -> void:
 	auto_floor = false
 	show_floor(index)
-	if camera != null:
-		camera.focus_height(world.loader.levels[shown_floor])
 	refresh_left = 0.0
-	hud.show_toast("Floor %d / %d" % [shown_floor + 1, world.loader.levels.size()])
 
 
-func step_floor(delta: int) -> void:
-	goto_floor(shown_floor + delta)
-
-
-func enable_auto_floor() -> void:
-	if world == null or world.loader == null:
-		return
+func on_auto_floor_enabled() -> void:
 	auto_floor = true
 	if not world.controllers.is_empty():
 		select(selected)
 	else:
 		show_floor(shown_floor)
 	refresh_left = 0.0
-	hud.show_toast("Floor follows the agent")
 
 
-func on_floor_up() -> void:
-	step_floor(1)
+func goto_floor(index: int) -> void:
+	if controls != null:
+		controls.goto_floor(index)
 
 
-func on_floor_down() -> void:
-	step_floor(-1)
+func step_floor(delta: int) -> void:
+	if controls != null:
+		controls.step_floor(delta)
 
 
-func on_floor_top() -> void:
-	if world == null or world.loader == null:
-		return
-	goto_floor(world.loader.levels.size() - 1)
-
-
-func on_floor_bottom() -> void:
-	goto_floor(0)
-
-
-func on_floor_follow() -> void:
-	enable_auto_floor()
+func enable_auto_floor() -> void:
+	if controls != null:
+		controls.enable_auto_floor()
 
 
 func view_floor(c) -> int:
@@ -292,16 +288,7 @@ func change_speed(step: int) -> void:
 
 
 func click_point(screen: Vector2):
-	var origin = camera.project_ray_origin(screen)
-	var dir = camera.project_ray_normal(screen)
-	var y = world.loader.levels[shown_floor]
-	if abs(dir.y) < 0.0001:
-		return null
-	var t = (y - origin.y) / dir.y
-	if t <= 0.0:
-		return null
-	var hit = origin + dir * t
-	return Vector2(hit.x, hit.z)
+	return ControlsScript.plane_point(camera, screen, world.loader.levels[shown_floor])
 
 
 func place_agent(p: Vector2) -> void:
@@ -338,131 +325,159 @@ func add_on_every_floor() -> void:
 	hud.show_toast("Added %d agents, one per floor" % added)
 
 
-func remove_selected() -> void:
+func remove_controller(c) -> bool:
 	if world.training:
 		hud.show_toast("Agents cannot be removed while Python is training")
-		return
-	var c = controller()
-	if c == null:
-		return
-	var number = selected + 1
-	world.remove_agent(c)
-	tints.erase(c)
-	if world.controllers.is_empty():
-		hud.show_toast("Agent %d removed, no agents left (A + click to add)" % number)
-		return
-	select(min(selected, world.controllers.size() - 1))
-	hud.show_toast("Agent %d removed" % number)
-
-
-func pick_agent(p: Vector2) -> bool:
-	var best = null
-	var best_distance = PICK_RADIUS
-	for c in world.controllers:
-		if not agent_shown(c):
-			continue
-		var d = c.agent.plane_position().distance_to(p)
-		if d < best_distance:
-			best = c
-			best_distance = d
-	if best == null:
 		return false
-	select_controller(best)
+	if c == null:
+		return false
+	var index = world.controllers.find(c)
+	if index < 0:
+		return false
+	var prev = controller()
+	var number = index + 1
+	if not world.remove_agent(c):
+		return false
+	tints.erase(c)
+	refresh_left = 0.0
+	if world.controllers.is_empty():
+		selected = 0
+		if camera != null:
+			camera.target = null
+			camera.following = false
+		hud.show_toast("Agent %d removed, no agents left (A + click to add)" % number)
+		return true
+	if prev != null and prev != c:
+		selected = world.controllers.find(prev)
+	else:
+		select(min(selected, world.controllers.size() - 1))
+	hud.show_toast("Agent %d removed" % number)
+	return true
+
+
+func remove_selected() -> void:
+	remove_controller(controller())
+
+
+func shown_agent_entries() -> Array:
+	var entries = []
+	for c in world.controllers:
+		if agent_shown(c):
+			entries.append({"id": c, "body": c.agent})
+	return entries
+
+
+func pick_agent_under(screen: Vector2, radius: float):
+	if world == null or camera == null:
+		return null
+	var w3d = world.get_world_3d()
+	if w3d != null:
+		var origin = camera.project_ray_origin(screen)
+		var dir = camera.project_ray_normal(screen)
+		var query = PhysicsRayQueryParameters3D.create(origin, origin + dir * camera.far, world.agent_mask(shown_floor))
+		var hit = w3d.direct_space_state.intersect_ray(query)
+		if not hit.is_empty() and hit.collider is CharacterBody3D:
+			for c in world.controllers:
+				if c.agent == hit.collider and agent_shown(c):
+					return c
+	return ControlsScript.pick_body_from_ray(camera, screen, shown_agent_entries(), radius)
+
+
+func select_agent_at(screen: Vector2) -> bool:
+	var picked = pick_agent_under(screen, ControlsScript.SELECT_PICK_RADIUS)
+	if picked == null:
+		return false
+	select_controller(picked)
 	hud.show_toast("Agent %d" % (selected + 1))
 	return true
 
 
+func remove_agent_at(screen: Vector2) -> bool:
+	var picked = pick_agent_under(screen, ControlsScript.REMOVE_PICK_RADIUS)
+	if picked == null:
+		return false
+	return remove_controller(picked)
+
+
+func place_agent_at(screen: Vector2) -> void:
+	var p = click_point(screen)
+	if p != null:
+		place_agent(p)
+
+
+func cycle_agent(step: int) -> void:
+	if world.controllers.is_empty():
+		return
+	select(selected + step)
+	hud.show_toast("Agent %d" % (selected + 1))
+
+
+func add_agents_all_floors() -> void:
+	add_on_every_floor()
+
+
+func remove_selected_agent() -> void:
+	remove_selected()
+
+
+func toggle_pause() -> void:
+	if not world.training:
+		get_tree().paused = not get_tree().paused
+		hud.show_toast("Paused" if get_tree().paused else "Running")
+
+
+func cycle_driver() -> void:
+	if not world.training:
+		hud.show_toast("Driver: %s" % world.cycle_driver())
+
+
+func restart_sim() -> void:
+	if not world.training:
+		if world.drill:
+			world.restart_drill()
+			hud.hide_summary()
+			hud.show_toast("Drill restarted")
+		elif controller():
+			controller().needs_reset = true
+
+
+func toggle_route() -> void:
+	overlay.show_route = not overlay.show_route
+
+
+func toggle_rays() -> void:
+	overlay.show_rays = not overlay.show_rays
+
+
+func toggle_heatmap() -> void:
+	hud.show_toast("Distance map %s" % ("on" if overlay.toggle_heatmap(shown_floor) else "off"))
+
+
+func follow_selected_agent() -> void:
+	if controller():
+		camera.follow(controller().agent)
+		hud.show_toast("Following agent %d" % (selected + 1))
+
+
+func reset_camera_view() -> void:
+	camera.set_home(world.loader.area(), world.loader.levels[shown_floor])
+	camera.reset_view()
+	hud.show_toast("View reset")
+
+
+func on_escape() -> void:
+	if not world.training:
+		world.back_to_editor()
+
+
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
-		if world == null or world.nav == null or camera == null:
-			return
-		var p = click_point(event.position)
-		if p == null:
-			return
-		if placing:
-			place_agent(p)
-		else:
-			pick_agent(p)
-		return
-	if not event is InputEventKey or not event.pressed or event.echo:
-		return
 	if world == null or world.nav == null:
-		if event.keycode == KEY_ESCAPE:
+		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 			world.back_to_editor()
 		return
-	var key = event.keycode
-	if key >= KEY_1 and key <= KEY_9:
-		if key - KEY_1 < world.loader.levels.size():
-			goto_floor(key - KEY_1)
-		return
-	match key:
-		KEY_0:
-			enable_auto_floor()
-		KEY_PAGEUP:
-			step_floor(1)
-		KEY_PAGEDOWN:
-			step_floor(-1)
-		KEY_TAB, KEY_N:
-			select(selected + (-1 if event.shift_pressed else 1))
-			hud.show_toast("Agent %d" % (selected + 1))
-		KEY_A:
-			if camera.orbiting:
-				return
-			if event.shift_pressed:
-				add_on_every_floor()
-			else:
-				placing = not placing
-				hud.show_toast("Placement mode on: left click on floor %d" % (shown_floor + 1) if placing else "Placement mode off")
-		KEY_DELETE, KEY_X:
-			remove_selected()
-		KEY_H:
-			hud.toggle_all()
-		KEY_F1, KEY_SLASH, KEY_QUESTION:
-			hud.toggle_help()
-		KEY_EQUAL, KEY_PLUS, KEY_KP_ADD:
-			change_speed(1)
-		KEY_MINUS, KEY_KP_SUBTRACT:
-			change_speed(-1)
-		KEY_SPACE:
-			if not world.training:
-				get_tree().paused = not get_tree().paused
-				hud.show_toast("Paused" if get_tree().paused else "Running")
-		KEY_M:
-			if not world.training:
-				hud.show_toast("Driver: %s" % world.cycle_driver())
-		KEY_ENTER, KEY_KP_ENTER:
-			if not world.training:
-				if world.drill:
-					world.restart_drill()
-					hud.hide_summary()
-					hud.show_toast("Drill restarted")
-				elif controller():
-					controller().needs_reset = true
-		KEY_P:
-			overlay.show_route = not overlay.show_route
-		KEY_L:
-			hud.toggle_legend()
-			hud.show_toast("Legend %s" % ("on" if hud.legend_panel.visible else "off"))
-		KEY_V:
-			overlay.show_rays = not overlay.show_rays
-		KEY_G:
-			hud.show_toast("Distance map %s" % ("on" if overlay.toggle_heatmap(shown_floor) else "off"))
-		KEY_T:
-			hud.show_toast("Top-down view" if camera.toggle_top_down() else "Perspective view")
-		KEY_F:
-			if controller():
-				camera.follow(controller().agent)
-				hud.show_toast("Following agent %d" % (selected + 1))
-		KEY_R:
-			camera.set_home(world.loader.area(), world.loader.levels[shown_floor])
-			camera.reset_view()
-			hud.show_toast("View reset")
-		KEY_ESCAPE:
-			if placing:
-				placing = false
-				hud.show_toast("Placement mode off")
-			elif not world.training:
-				world.back_to_editor()
+	if controls != null:
+		controls.handle_input(event)
+		placing = controls.placing
 
 
 func _process(delta: float) -> void:

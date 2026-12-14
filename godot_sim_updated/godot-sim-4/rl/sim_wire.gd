@@ -3,6 +3,7 @@ extends RefCounted
 const MAX_MESSAGE = 8 * 1024 * 1024
 const AGENT_STRIDE = 13
 const FRAME_SECONDS = 0.05
+const MSG_REMOVE_AGENT = "remove_agent"
 
 const FLAG_SPRINTING = 1
 const FLAG_EXHAUSTED = 2

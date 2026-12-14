@@ -361,7 +361,10 @@ func stair_ray_mask(stair) -> int:
 
 
 func perceivable(c) -> Array:
-	var members = agents_on_floor(c.floor_index)
+	var members = []
+	for other in agents_on_floor(c.floor_index):
+		if is_instance_valid(other.agent) and not other.agent.fallen:
+			members.append(other)
 	if not nav.multifloor:
 		return members
 	var extra = []
@@ -381,7 +384,7 @@ func perceivable(c) -> Array:
 	var y = c.agent.global_position.y
 	var result = members.duplicate()
 	for other in extra:
-		if abs(other.agent.global_position.y - y) <= STAIR_VERTICAL_REACH:
+		if is_instance_valid(other.agent) and not other.agent.fallen and abs(other.agent.global_position.y - y) <= STAIR_VERTICAL_REACH:
 			result.append(other)
 	return result
 
@@ -657,9 +660,34 @@ func register_with_sync(c) -> void:
 		c.control_mode = c.ControlModes.HUMAN
 
 
-func remove_agent(controller) -> void:
+func resolve_controller(target):
+	if target is int:
+		if target >= 0 and target < controllers.size():
+			return controllers[target]
+		return null
+	return target
+
+
+func controller_by_slot(slot: int):
+	for c in controllers:
+		if c.slot == slot:
+			return c
+	return null
+
+
+func remove_agent_by_slot(slot: int) -> bool:
+	var c = controller_by_slot(slot)
+	if c == null:
+		return false
+	return remove_agent(c)
+
+
+func remove_agent(target) -> bool:
+	var controller = resolve_controller(target)
 	if training or controller == null or not controller in controllers:
-		return
+		return false
+	controller.retired = true
+	controller.set_physics_process(false)
 	controller.clear_stair()
 	for key in floor_members:
 		floor_members[key].erase(controller)
@@ -675,10 +703,15 @@ func remove_agent(controller) -> void:
 			sync.agents_training.erase(controller)
 	var body = controller.agent
 	if body != null and is_instance_valid(body):
-		remove_child(body)
+		body.collision_layer = 0
+		body.collision_mask = 0
+		body.set_physics_process(false)
+		if body.get_parent() == self:
+			remove_child(body)
 		body.queue_free()
-	if drill and drill_live and drill_all_retired():
+	if drill and drill_live and not drill_complete and drill_all_retired():
 		close_drill()
+	return true
 
 
 func roll_active_target(count: int) -> void:
@@ -982,7 +1015,7 @@ func count_drill_collisions() -> void:
 	var overlapping := {}
 	var reach_extra = ControllerScript.CONTACT_REACH
 	for a in controllers:
-		if a.retired:
+		if a.retired or a.dormant or a.agent.fallen:
 			continue
 		var ia = a.get_instance_id()
 		var pa = a.agent.plane_position()
@@ -990,7 +1023,7 @@ func count_drill_collisions() -> void:
 		var reach = a.agent.RADIUS * 2.0 + reach_extra
 		var y_limit = a.agent.HALF_HEIGHT * 1.5
 		for b in perceivable(a):
-			if b == a or b.retired or b.get_instance_id() <= ia:
+			if b == a or b.retired or b.dormant or b.agent.fallen or b.get_instance_id() <= ia:
 				continue
 			if abs(b.agent.global_position.y - ya) > y_limit:
 				continue

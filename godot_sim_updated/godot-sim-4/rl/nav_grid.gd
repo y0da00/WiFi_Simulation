@@ -109,6 +109,7 @@ class Floor:
 	var holes := []
 	var stairs_down := []
 	var stairs_up := []
+	var stairs_out := []
 	var object_block := PackedByteArray()
 
 	func walkable(idx: int) -> bool:
@@ -151,6 +152,40 @@ class Stair:
 	var top_point := Vector2.ZERO
 	var d_foot := INF
 	var d_base := INF
+	var up := false
+
+	func toward(x: float) -> float:
+		return run - x if up else x
+
+	func src() -> int:
+		return lo if up else hi
+
+	func dst() -> int:
+		return hi if up else lo
+
+	func src_point() -> Vector2:
+		return foot_point if up else top_point
+
+	func dst_point() -> Vector2:
+		return top_point if up else foot_point
+
+	func dst_cell() -> int:
+		return top_cell if up else foot_cell
+
+	func dst_mid() -> Vector2:
+		return mid_high if up else mid_low
+
+	func src_x() -> float:
+		return 0.0 if up else run
+
+	func dst_x() -> float:
+		return run if up else 0.0
+
+	func dst_y() -> float:
+		return z1 if up else z0
+
+	func src_entry() -> Vector2:
+		return point(0.5, 0.0) if up else point(run - 0.5, 0.0)
 
 	func along(p: Vector2) -> float:
 		return (p - mid_low).dot(u)
@@ -166,7 +201,7 @@ class Stair:
 
 	func distance_along(x: float) -> float:
 		var base = d_base if d_base < INF else d_foot + foot
-		var t = clamp(x, -reach, run + reach)
+		var t = clamp(toward(x), -reach, run + reach)
 		if t < 0.0:
 			return max(base + t, min(base, d_foot))
 		if t <= run:
@@ -180,7 +215,7 @@ class Stair:
 		return distance_along(along(p)) + max(abs(lateral(p)) - opening(), 0.0)
 
 	func top_distance() -> float:
-		return distance_along(run + foot)
+		return distance_along(-foot if up else run + foot)
 
 	func top_entry() -> Vector2:
 		return point(run - 0.5, 0.0)
@@ -258,6 +293,7 @@ var segments := []
 var connection_segments := {}
 var connection_notes := []
 var multifloor := false
+var ground := 0
 var mode_note := ""
 var build_msec := 0
 var area_cache := {}
@@ -283,6 +319,7 @@ func build(loader, mode := -1) -> void:
 	connection_notes = []
 	segments = parse_segments(loader)
 	choose_mode(loader, mode)
+	ground = pick_ground(loader.levels)
 	for i in loader.levels.size():
 		floors.append(build_floor(loader, i, multifloor))
 	if multifloor:
@@ -298,6 +335,25 @@ func build(loader, mode := -1) -> void:
 	setup_exits(loader)
 	solve_distances()
 	build_msec = Time.get_ticks_msec() - started
+
+
+func pick_ground(levels: Array) -> int:
+	var best = 0
+	for i in levels.size():
+		var y = float(levels[i])
+		var best_y = float(levels[best])
+		if abs(y) < abs(best_y) - 0.05 or (abs(abs(y) - abs(best_y)) <= 0.05 and y > best_y):
+			best = i
+	return best
+
+
+func solve_order() -> Array:
+	var order = [ground]
+	for i in range(ground - 1, -1, -1):
+		order.append(i)
+	for i in range(ground + 1, floors.size()):
+		order.append(i)
+	return order
 
 
 func choose_mode(loader, mode: int) -> void:
@@ -1117,9 +1173,11 @@ func link_stairs() -> void:
 		s.foot_point = center(s.foot_cell)
 		s.top_point = center(s.top_cell)
 		s.index = linked.size()
+		s.up = s.hi <= ground
 		linked.append(s)
 		floors[s.hi].stairs_down.append(s)
 		floors[s.lo].stairs_up.append(s)
+		floors[s.src()].stairs_out.append(s)
 	stairs = linked
 
 
@@ -1127,14 +1185,15 @@ func stair_seeds(f: Floor) -> Dictionary:
 	var seeds = {}
 	if not multifloor:
 		return seeds
-	for s in f.stairs_down:
-		s.d_foot = floors[s.lo].distance[s.foot_cell]
+	for s in f.stairs_out:
+		s.d_foot = floors[s.dst()].distance[s.dst_cell()]
 		s.d_base = INF
 		if s.d_foot == INF:
 			continue
-		var at_zero = distance_at(floors[s.lo], s.mid_low)
+		var at_zero = distance_at(floors[s.dst()], s.dst_mid())
 		s.d_base = at_zero if at_zero < INF else s.d_foot + s.foot
-		for idx in cells_in_polygon(quad(s, s.run, s.run + s.reach, -s.opening(), s.opening())):
+		var entry = quad(s, -s.reach, 0.0, -s.opening(), s.opening()) if s.up else quad(s, s.run, s.run + s.reach, -s.opening(), s.opening())
+		for idx in cells_in_polygon(entry):
 			if f.walkable(idx):
 				seeds[idx] = min(seeds.get(idx, INF), s.distance_along(s.along(center(idx))))
 	return seeds
@@ -1167,22 +1226,22 @@ func building_distance(floor_index: int, p: Vector2, stair = null) -> float:
 	var s = stair_band(floor_index, p)
 	if s == null:
 		return d
-	if s.hi == floor_index:
+	if s.src() == floor_index:
 		return min(d, s.band_distance(p))
 	return d if d < INF else s.band_distance(p)
 
 
 func route_waypoint(floor_index: int, p: Vector2, stair, cells: int) -> Vector2:
 	if stair != null:
-		return stair.foot_point
+		return stair.dst_point()
 	var f = floors[floor_index]
 	if multifloor:
 		var aim = stair_band(floor_index, p, STAIR_AIM_PAD)
-		if aim != null and aim.hi == floor_index:
-			return aim.top_entry()
+		if aim != null and aim.src() == floor_index:
+			return aim.src_entry()
 		var s = stair_band(floor_index, p)
 		if s != null and start_cell(f, p) < 0:
-			return s.top_entry() if s.hi == floor_index else s.foot_point
+			return s.src_entry() if s.src() == floor_index else s.dst_point()
 	return waypoint(f, p, cells)
 
 
@@ -1673,7 +1732,7 @@ func collect_doors(loader, f: Floor) -> void:
 		var side_b = in_floor_at(f, middle - normal * EXTERIOR_PROBE)
 		var id = f.doors.size()
 		f.doors.append({"id": id, "poly": poly, "center": middle, "normal": normal, "rooms": [], "cells": 0,
-			"exterior": f.index == 0 and side_a != side_b})
+			"exterior": f.index == ground and side_a != side_b})
 		for idx in cells_in_polygon(grow(poly, DOOR_REACH)):
 			if f.walkable(idx) and f.door_of[idx] < 0:
 				f.door_of[idx] = id
@@ -1805,9 +1864,9 @@ func setup_exits(loader) -> void:
 		f.synthetic_exits = []
 		f.synthetic_normals = []
 		f.blocked_exits = []
-		if multifloor and f.index > 0:
-			f.exit_rule = "stairs down"
-		elif f.index == 0:
+		if multifloor and f.index != ground:
+			f.exit_rule = "stairs up" if f.index < ground else "stairs down"
+		elif f.index == ground:
 			for d in f.doors:
 				if not d.exterior:
 					continue
@@ -1925,12 +1984,12 @@ func exterior_mask(f: Floor) -> PackedByteArray:
 	return outside
 
 
-func outward_direction(outside: PackedByteArray, p: Vector2) -> Vector2:
+func outward_direction(outside: PackedByteArray, p: Vector2, reach := BOUNDARY_REACH) -> Vector2:
 	var total = Vector2.ZERO
 	for k in 16:
 		var dir = Vector2.RIGHT.rotated(TAU * k / 16)
 		var d = CELL
-		while d <= BOUNDARY_REACH:
+		while d <= reach:
 			var idx = cell_at(p + dir * d)
 			if idx >= 0 and outside[idx] == 1:
 				total += dir / d
@@ -1961,30 +2020,20 @@ func add_synthetic_exit(f: Floor, comp: int) -> void:
 	middle /= count
 	var best = -1
 	var best_score = -INF
-	for idx in width * height:
-		if f.component[idx] != comp or f.free[idx] == 0:
-			continue
-		var p = center(idx)
-		var dir = outward_direction(outside, p)
-		if dir == Vector2.ZERO:
-			continue
-		var score = 0.0
-		if feet.is_empty():
-			score = p.distance_to(middle)
-		else:
-			score = INF
-			for foot in feet:
-				score = min(score, p.distance_to(foot))
-			score = min(score, SYNTH_EXIT_FAR)
-		var room = f.room_of[idx]
-		if room >= 0 and f.rooms[room].cells.size() >= EXIT_ROOM_CELLS:
-			score += 100.0
-		elif f.door_of[idx] >= 0:
-			score += 50.0
-		score -= 0.01 * p.distance_to(middle)
-		if score > best_score:
-			best_score = score
-			best = idx
+	var reach = BOUNDARY_REACH
+	while best < 0 and reach <= BOUNDARY_REACH * 16.0:
+		for idx in width * height:
+			if f.component[idx] != comp or f.free[idx] == 0:
+				continue
+			var p = center(idx)
+			var dir = outward_direction(outside, p, reach)
+			if dir == Vector2.ZERO:
+				continue
+			var score = synthetic_score(f, idx, p, feet, middle)
+			if score > best_score:
+				best_score = score
+				best = idx
+		reach *= 2.0
 	if best < 0:
 		return
 	var spot = center(best)
@@ -1997,7 +2046,25 @@ func add_synthetic_exit(f: Floor, comp: int) -> void:
 	f.exits.append(spot)
 	f.exit_cells.append(cells)
 	f.synthetic_exits.append(spot)
-	f.synthetic_normals.append(outward_direction(outside, spot))
+	f.synthetic_normals.append(outward_direction(outside, spot, reach))
+
+
+func synthetic_score(f: Floor, idx: int, p: Vector2, feet: Array, middle: Vector2) -> float:
+	var score = 0.0
+	if feet.is_empty():
+		score = p.distance_to(middle)
+	else:
+		score = INF
+		for foot in feet:
+			score = min(score, p.distance_to(foot))
+		score = min(score, SYNTH_EXIT_FAR)
+	var room = f.room_of[idx]
+	if room >= 0 and f.rooms[room].cells.size() >= EXIT_ROOM_CELLS:
+		score += 100.0
+	elif f.door_of[idx] >= 0:
+		score += 50.0
+	score -= 0.01 * p.distance_to(middle)
+	return score
 
 
 func square(p: Vector2, half: float) -> PackedVector2Array:
@@ -2022,7 +2089,7 @@ func exit_component(f: Floor, cells: PackedInt32Array) -> int:
 func roll_blocked_exits(rng: RandomNumberGenerator, enabled: bool) -> void:
 	if floors.is_empty():
 		return
-	var g = floors[0]
+	var g = floors[ground]
 	g.exits = g.all_exits.duplicate()
 	g.exit_cells = g.all_exit_cells.duplicate()
 	g.blocked_exits = []
@@ -2067,8 +2134,8 @@ func roll_blocked_exits(rng: RandomNumberGenerator, enabled: bool) -> void:
 
 
 func solve_distances() -> void:
-	for f in floors:
-		solve_floor(f)
+	for i in solve_order():
+		solve_floor(floors[i])
 
 
 func solve_floor(f: Floor) -> void:
@@ -2077,15 +2144,15 @@ func solve_floor(f: Floor) -> void:
 	for cells in f.exit_cells:
 		for idx in cells:
 			f.exit[idx] = 1
-	if multifloor and f.index > 0:
+	if multifloor and f.index != ground:
 		f.targets = []
 	else:
 		f.targets = f.exits.duplicate()
 	var seeds = stair_seeds(f)
-	if multifloor and f.index > 0:
-		for s in f.stairs_down:
+	if multifloor and f.index != ground:
+		for s in f.stairs_out:
 			if s.d_foot < INF:
-				f.targets.append(s.top_point)
+				f.targets.append(s.src_point())
 	compute_distance(f, seeds)
 	summarize_rooms(f)
 
@@ -2262,9 +2329,9 @@ func spawn_cell_ok(f: Floor, p: Vector2) -> bool:
 
 
 func routes_down(f: Floor) -> bool:
-	if not multifloor or f.index == 0:
+	if not multifloor or f.index == ground:
 		return not f.exits.is_empty()
-	for s in f.stairs_down:
+	for s in f.stairs_out:
 		if s.d_foot < INF:
 			return true
 	return false
@@ -2382,9 +2449,19 @@ func apply_object_cells(f: Floor, cells: PackedInt32Array) -> void:
 
 
 func refresh_distances(changed: Array) -> void:
-	var lowest = changed.min()
-	for f in floors:
-		if f.index in changed or (multifloor and f.index >= lowest):
+	var dirty = {}
+	for i in changed:
+		dirty[i] = true
+	for i in solve_order():
+		var f = floors[i]
+		var redo = dirty.has(i)
+		if not redo and multifloor:
+			for s in f.stairs_out:
+				if dirty.has(s.dst()):
+					redo = true
+					break
+		if redo:
+			dirty[i] = true
 			solve_floor(f)
 
 

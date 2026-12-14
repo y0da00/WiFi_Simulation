@@ -33,6 +33,7 @@ const FALL_PITCH = 1.48
 const KNOWLEDGE_COLORS = [Color(0.15, 0.95, 0.3), Color(1.0, 0.85, 0.1), Color(1.0, 0.25, 0.2)]
 const MARKER_RADIUS = 0.11
 const MARKER_LIFT = 0.18
+const AGENT_LAYER_BITS = ((1 << 10) - 1) << 20
 
 var requested_movement := Vector2.ZERO
 var sprint_intent := false
@@ -50,6 +51,8 @@ var slow := false
 var fallen := false
 var recovery_left := 0.0
 var recovery_total := 0.0
+var standing_layer := 0
+var standing_mask := 0
 var floor_y := 0.0
 var ramp = null
 var base_color := Color.WHITE
@@ -285,6 +288,11 @@ func fall(duration: float) -> void:
 	if fallen:
 		return
 	fallen = true
+	if collision_layer != 0:
+		standing_layer = collision_layer
+		standing_mask = collision_mask
+	collision_layer = 0
+	collision_mask = standing_mask & ~AGENT_LAYER_BITS
 	recovery_total = maxf(duration, 0.05)
 	recovery_left = recovery_total
 	requested_movement = Vector2.ZERO
@@ -408,6 +416,8 @@ func update_visual(delta: float) -> void:
 
 func place(position_on_floor: Vector2, y: float, layer: int, mask: int) -> void:
 	floor_y = y
+	standing_layer = layer
+	standing_mask = mask
 	collision_layer = layer
 	collision_mask = mask
 	ramp = null
@@ -488,11 +498,18 @@ func update_stamina(delta: float) -> void:
 
 func _physics_process(delta: float) -> void:
 	if fallen:
+		if collision_layer != 0:
+			standing_layer = collision_layer
+			standing_mask = collision_mask
+			collision_layer = 0
+			collision_mask = standing_mask & ~AGENT_LAYER_BITS
 		recovery_left = maxf(recovery_left - delta, 0.0)
 		if recovery_left <= 0.0:
 			fallen = false
 			recovery_left = 0.0
 			recovery_total = 0.0
+			collision_layer = standing_layer
+			collision_mask = standing_mask
 	if fallen:
 		requested_movement = Vector2.ZERO
 		sprint_intent = false
@@ -533,6 +550,8 @@ func update_contacts() -> void:
 		var hit := get_slide_collision(i)
 		var body := hit.get_collider()
 		if body is CharacterBody3D:
+			if "fallen" in body and body.fallen:
+				continue
 			agent_contact = true
 			var id := body.get_instance_id()
 			if seen.has(id):

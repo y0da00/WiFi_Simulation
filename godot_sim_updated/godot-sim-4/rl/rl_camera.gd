@@ -21,6 +21,8 @@ var following := true
 var top_down := false
 var orbiting := false
 var panning := false
+var input_enabled := true
+var block_ws := false
 var home := {}
 var last_tick := 0
 
@@ -83,12 +85,13 @@ func _process(_delta: float) -> void:
 	var now = Time.get_ticks_usec()
 	var dt = clamp((now - last_tick) / 1000000.0, 0.0, 0.1)
 	last_tick = now
-	if not typing() and not Input.is_key_pressed(KEY_CTRL):
+	if input_enabled and not typing() and not Input.is_key_pressed(KEY_CTRL):
 		var move = Vector3.ZERO
-		if Input.is_physical_key_pressed(KEY_W):
-			move += flat_forward()
-		if Input.is_physical_key_pressed(KEY_S):
-			move -= flat_forward()
+		if not block_ws:
+			if Input.is_physical_key_pressed(KEY_W):
+				move += flat_forward()
+			if Input.is_physical_key_pressed(KEY_S):
+				move -= flat_forward()
 		if Input.is_physical_key_pressed(KEY_D):
 			move += flat_right()
 		if Input.is_physical_key_pressed(KEY_A) and orbiting:
@@ -108,12 +111,23 @@ func _process(_delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if not input_enabled:
+		orbiting = false
+		panning = false
+		return
 	if event is InputEventMouseButton:
 		match event.button_index:
 			MOUSE_BUTTON_RIGHT:
-				orbiting = event.pressed
-			MOUSE_BUTTON_MIDDLE:
-				panning = event.pressed
+				if event.pressed:
+					if event.shift_pressed:
+						panning = true
+						orbiting = false
+					else:
+						orbiting = true
+						panning = false
+				else:
+					orbiting = false
+					panning = false
 			MOUSE_BUTTON_WHEEL_UP when event.pressed:
 				distance = clamp(distance * ZOOM_FACTOR, MIN_DISTANCE, MAX_DISTANCE)
 			MOUSE_BUTTON_WHEEL_DOWN when event.pressed:

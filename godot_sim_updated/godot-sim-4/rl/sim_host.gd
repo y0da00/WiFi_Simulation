@@ -135,6 +135,10 @@ func command(peer: int, name: String, payload: Dictionary) -> void:
 		"add_agent":
 			var at = payload.get("at")
 			send(s, {"type": "add_agent", "floor": int(payload.get("floor", 0)), "at": at if at is Vector2 and at.is_finite() else null})
+		SimWire.MSG_REMOVE_AGENT:
+			var slot = int(payload.get("slot", -1))
+			if slot >= 0:
+				send(s, {"type": SimWire.MSG_REMOVE_AGENT, "slot": slot})
 		"probe":
 			var at = payload.get("at")
 			var to = payload.get("to")

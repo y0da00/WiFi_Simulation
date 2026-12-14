@@ -131,6 +131,8 @@ func handle(message: Dictionary) -> void:
 			send({"type": "notice", "message": "Driver: %s" % world.driver_name()})
 		"add_agent":
 			add_agent(message)
+		SimWire.MSG_REMOVE_AGENT:
+			remove_agent(message)
 		"probe":
 			probes.append(message)
 		"stop":
@@ -162,3 +164,11 @@ func add_agent(message: Dictionary) -> void:
 		return
 	var c = world.add_agent(int(spot.floor), spot.position)
 	send({"type": "notice", "message": "Agent %d added on floor %d" % [c.slot + 1, floor_index + 1] if c != null else "Agent limit reached"})
+
+
+func remove_agent(message: Dictionary) -> void:
+	var slot = int(message.get("slot", -1))
+	if world.remove_agent_by_slot(slot):
+		send({"type": "notice", "message": "Agent %d removed" % (slot + 1)})
+	else:
+		send({"type": "notice", "message": "Agent %d not found" % (slot + 1)})

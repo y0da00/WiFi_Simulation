@@ -361,11 +361,13 @@ func change_floor(next_floor: int) -> void:
 	current_room = -1
 	door_since_room = -1
 	last_door = -1
-	if next_floor < previous:
-		floors_descended += previous - next_floor
-		total_descended += previous - next_floor
-		if next_floor < lowest_floor:
-			var newly_lower := lowest_floor - next_floor
+	var ground: int = nav.ground
+	var progress := absi(previous - ground) - absi(next_floor - ground)
+	if progress > 0:
+		floors_descended += progress
+		total_descended += progress
+		if absi(next_floor - ground) < absi(lowest_floor - ground):
+			var newly_lower := absi(lowest_floor - ground) - absi(next_floor - ground)
 			lowest_floor = next_floor
 			gain("floor_down", newly_lower)
 
@@ -677,8 +679,8 @@ func ray_observation() -> Array:
 	query.exclude = [agent.get_rid()]
 	query.from = from
 	var has_floor_exits: bool = stair == null and not open_exits_on_floor().is_empty()
-	var check_stairs_down: bool = stair == null and nav.multifloor and not nav_floor.stairs_down.is_empty()
-	var cur_along: float = stair.along(pos) if stair != null else 0.0
+	var check_stairs_down: bool = stair == null and nav.multifloor and not nav_floor.stairs_out.is_empty()
+	var cur_along: float = stair.toward(stair.along(pos)) if stair != null else 0.0
 
 	for k in RAY_COUNT:
 		var angle := TAU * float(k) / float(RAY_COUNT)
@@ -707,7 +709,7 @@ func ray_observation() -> Array:
 			var sample_t := minf(t, phys_dist)
 			var p := pos + dir2 * sample_t
 			if stair != null:
-				if stair_dist == INF and stair.inside(p, 0.15) and stair.along(p) < cur_along - 0.05:
+				if stair_dist == INF and stair.inside(p, 0.15) and stair.toward(stair.along(p)) < cur_along - 0.05:
 					stair_dist = sample_t
 			else:
 				var idx: int = nav.cell_at(p)
@@ -717,10 +719,10 @@ func ray_observation() -> Array:
 					if door_cell_dist == INF and nav_floor.door_of[idx] >= 0:
 						door_cell_dist = sample_t
 				if check_stairs_down and stair_dist == INF:
-					for s in nav_floor.stairs_down:
+					for s in nav_floor.stairs_out:
 						if s.d_foot == INF:
 							continue
-						if s.in_band(p, floor_index, nav.STAIR_BAND_REACH, 0.15) or s.inside(p, 0.15) or p.distance_to(s.top_point) <= 0.55:
+						if s.in_band(p, floor_index, nav.STAIR_BAND_REACH, 0.15) or s.inside(p, 0.15) or p.distance_to(s.src_point()) <= 0.55:
 							stair_dist = sample_t
 							break
 			if t >= phys_dist:
@@ -817,20 +819,20 @@ func entity_observation() -> Array:
 
 	if nav.multifloor:
 		if stair != null:
-			var foot_pt: Vector2 = stair.foot_point
+			var foot_pt: Vector2 = stair.dst_point()
 			var dist := pos.distance_to(foot_pt)
 			if dist <= ENTITY_RADIUS:
 				tokens.append(make_token(world_to_local(foot_pt - pos), dist, Vector2.ZERO, 2))
 		else:
 			var nearby_stairs := []
-			for s in nav_floor.stairs_down:
+			for s in nav_floor.stairs_out:
 				if s.d_foot == INF:
 					continue
 				var in_b: bool = s.in_band(pos, floor_index, nav.STAIR_BAND_REACH, 0.2)
-				var pt: Vector2 = s.top_entry() if in_b else s.top_point
+				var pt: Vector2 = s.src_entry() if in_b else s.src_point()
 				var d2 := pos.distance_squared_to(pt)
 				if d2 <= r2:
-					nearby_stairs.append([d2, pt, in_b, s.top_point])
+					nearby_stairs.append([d2, pt, in_b, s.src_point()])
 			nearby_stairs.sort_custom(func(a, b): return a[0] < b[0])
 			var stair_added := 0
 			for entry in nearby_stairs:
@@ -874,7 +876,7 @@ func proprio_observation() -> Array:
 	var spd: float = agent.current_speed()
 	var stair_prog := 0.0
 	if stair != null:
-		stair_prog = clampf(1.0 - stair.along(agent.plane_position()) / maxf(stair.run, 0.01), 0.0, 1.0)
+		stair_prog = clampf(1.0 - stair.toward(stair.along(agent.plane_position())) / maxf(stair.run, 0.01), 0.0, 1.0)
 	var has_exits := not open_exits_on_floor().is_empty()
 	var on_ground := 1.0 if stair == null and has_exits else 0.0
 	var needs_stairs := 1.0 if stair == null and not has_exits else 0.0
@@ -903,7 +905,7 @@ func critic_observation() -> Array:
 	var pos: Vector2 = agent.plane_position()
 	var floor_dist: float
 	if stair != null:
-		floor_dist = pos.distance_to(stair.foot_point)
+		floor_dist = pos.distance_to(stair.dst_point())
 	elif not open_exits_on_floor().is_empty():
 		floor_dist = nav.distance_at(nav_floor, pos)
 	else:
@@ -1022,7 +1024,7 @@ func sees_exit() -> bool:
 
 func route_target(pos: Vector2) -> Vector2:
 	if stair != null:
-		return stair.foot_point
+		return stair.dst_point()
 	return nav.nearest_target(nav_floor, pos)
 
 

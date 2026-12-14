@@ -11,6 +11,7 @@ const CERT_FILE = DATA_FOLDER + "server.crt"
 const PORT = 9080
 const SimHost = preload("res://rl/sim_host.gd")
 const SimClient = preload("res://rl/sim_client.gd")
+const CameraScript = preload("res://rl/rl_camera.gd")
 var server_address = "127.0.0.1"
 var python = "python" if OS.get_name() == "Windows" else "python3"
 const ANALYZE_SCRIPT = "../../dataset_analysis/analyze.py"
@@ -59,8 +60,7 @@ var grab_offset = Vector3.ZERO
 var placing = false                
 
 #camera
-var pivot = Node3D.new()             
-var cam = Camera3D.new()
+var cam = CameraScript.new()
 
 #scene
 var building = Node3D.new()
@@ -121,8 +121,7 @@ func _ready():
 	ghost.material_override.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	ghost.visible = false
 	add_child(ghost)
-	add_child(pivot)
-	pivot.add_child(cam)
+	add_child(cam)
 	sim_client = SimClient.new()
 	add_child(sim_client)
 	sim_client.setup(self)
@@ -584,6 +583,8 @@ func show_screen(screen):
 	projects_box.visible = screen == "projects"
 	new_box.visible = screen == "new"
 	main_ui.visible = screen == "main"
+	if sim_client != null:
+		sim_client.set_view_active(screen == "main")
 	if screen == "login":
 		user_field.grab_focus()
 
@@ -619,6 +620,8 @@ func load_project(bytes, size):
 	show_floors(levels.size())
 	scale_label.text = scale_text()
 	place_camera()
+	if sim_client != null:
+		sim_client.on_building_loaded()
 	scale_label.text = user_field.text.strip_edges() + "    " + scale_label.text
 	show_screen("main")
 
@@ -958,12 +961,15 @@ func show_floors(value):
 	get_viewport().gui_release_focus()
 	for i in level_nodes.size():
 		level_nodes[i].visible = i < value
+		ceilings[i].visible = i < value - 1
 	for id in objects:
 		show_box(id)
 	if objects.has(selected) and not objects[selected].node.visible:
 		select(0)
 	if placing:
 		move_ghost(get_viewport().get_mouse_position())
+	if sim_client != null:
+		sim_client.on_main_floor_changed(int(value) - 1)
 	update_info()
 
 
@@ -1234,42 +1240,16 @@ func place_box(mouse):
 	request_add.rpc_id(1, ghost.mesh.size, pos, ghost.rotation.y)
 
 
-func place_camera():
+func building_area() -> Rect2:
 	var area = Rect2(-5, -5, 10, 10) if obstacles.is_empty() else obstacles[0].rect
 	for o in obstacles:
 		area = area.merge(o.rect)
-	pivot.position = Vector3(area.get_center().x, levels[-1], area.get_center().y)
-	pivot.rotation_degrees.x = -50
-	cam.position.z = clamp(area.size.length(), 10.0, ZOOM_MAX)
+	return area
 
 
-func orbit(relative):
-	pivot.rotation_degrees.y -= relative.x * ORBIT_SPEED
-	pivot.rotation_degrees.x = clamp(pivot.rotation_degrees.x - relative.y * ORBIT_SPEED, PITCH_MIN, PITCH_MAX)
-
-
-func zoom_at(mouse, factor):
-	var new_dist = clamp(cam.position.z * factor, ZOOM_MIN, ZOOM_MAX)
-	var p = mouse_on_plane(mouse, pivot.position.y)
-	if p != null:
-		pivot.position += (p - pivot.position) * (1.0 - new_dist / cam.position.z)
-	cam.position.z = new_dist
-
-
-func pan(mouse, relative):
-	var before = mouse_on_plane(mouse - relative, pivot.position.y)
-	var after = mouse_on_plane(mouse, pivot.position.y)
-	if before != null and after != null:
-		pivot.position += before - after
-
-
-func move_camera(delta):
-	var dir = Vector3(
-		int(Input.is_action_pressed("ui_right")) - int(Input.is_action_pressed("ui_left")),
-		int(Input.is_action_pressed("y_down")) - int(Input.is_action_pressed("y_up")),
-		int(Input.is_action_pressed("ui_down")) - int(Input.is_action_pressed("ui_up")))
-	if dir != Vector3.ZERO:
-		pivot.position += dir.normalized().rotated(Vector3.UP, pivot.rotation.y) * cam.position.z / 4 * delta
+func place_camera():
+	cam.set_home(building_area(), levels[-1])
+	cam.reset_view()
 
 
 func make_ui():
@@ -1378,12 +1358,17 @@ func make_ui():
 
 #input
 func _unhandled_input(event):
+	if menu.visible:
+		return
 	if placing and handle_placing(event):
 		return
 	if event is InputEventMouseButton:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
 				get_viewport().gui_release_focus()
+				if event.pressed and sim_client != null and sim_client.is_placing_agent():
+					sim_client.handle_input(event)
+					return
 				var id = box_under_mouse(event.position) if event.pressed else 0
 				if id != 0 and held_by_other(id):
 					update_info("Box %d is being moved by player %d" % [id, locks[id]])
@@ -1394,37 +1379,40 @@ func _unhandled_input(event):
 					drag_mode = "box"
 				elif event.pressed:
 					select(0)
-					drag_mode = "orbit"
+					if sim_client != null:
+						sim_client.handle_input(event)
 				else:
 					drag_mode = ""
-			MOUSE_BUTTON_RIGHT:
-				drag_mode = "pan" if event.pressed else ""
-			MOUSE_BUTTON_WHEEL_UP when event.pressed:
-				zoom_at(event.position, ZOOM_FACTOR)
-			MOUSE_BUTTON_WHEEL_DOWN when event.pressed:
-				zoom_at(event.position, 1.0 / ZOOM_FACTOR)
+				return
+			MOUSE_BUTTON_MIDDLE:
+				if sim_client != null:
+					sim_client.handle_input(event)
+				return
 	elif event is InputEventMouseMotion:
-		match drag_mode:
-			"box": drag_to(event.position)
-			"orbit": orbit(event.relative)
-			"pan": pan(event.position, event.relative)
+		if drag_mode == "box":
+			drag_to(event.position)
 	elif event is InputEventKey and event.pressed:
+		if get_viewport().gui_get_focus_owner() != null:
+			return
 		if event.physical_keycode in [KEY_W, KEY_S] and objects.has(selected):
 			var dir = 1 if event.physical_keycode == KEY_W else -1
 			if event.shift_pressed:
 				nudge(dir)                   # holding the keys repeats the small step
 			elif not event.echo:
 				change_floor(dir)            # one floor per press
-		elif event.keycode == KEY_DELETE and objects.has(selected):
+			return
+		if event.keycode == KEY_DELETE and objects.has(selected):
 			request_remove.rpc_id(1, selected)
-		elif event.keycode == KEY_C:
+			return
+		if event.keycode == KEY_R and (placing or objects.has(selected)):
+			return
+		if event.keycode == KEY_C and not event.echo and not ceilings.is_empty():
 			var on = not ceilings[0].visible
 			for c in ceilings:
 				c.visible = on
-		elif event.keycode == KEY_F:
-			var on = not floors[0].visible
-			for f in floors:
-				f.visible = on
+			return
+		if sim_client != null:
+			sim_client.handle_input(event)
 
 
 func handle_placing(event):
@@ -1444,8 +1432,8 @@ func _process(delta):
 	sync_box()
 	if sim_client != null and sim_client.running():
 		update_sim_ui()
+	cam.block_ws = objects.has(selected)
 	if get_viewport().gui_get_focus_owner() != null:     # typing in a field
 		return
-	if Input.is_physical_key_pressed(KEY_R):
+	if Input.is_physical_key_pressed(KEY_R) and (placing or objects.has(selected)):
 		turn(delta)
-	move_camera(delta)
