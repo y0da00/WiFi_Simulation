@@ -1,5 +1,7 @@
 import os
+import sys
 import json
+import random
 from collections import defaultdict
 
 import numpy as np
@@ -130,7 +132,27 @@ def build_apartment(apt_id, rows, openings, stairs_by_floor, floor_below):
 
 
 
+def make_building(building_id, apartments, data):
+    rows_b = data.iloc[np.concatenate([a["idx"] for a in apartments])].copy()
+    rows_b["g"] = shapely.make_valid(shapely.from_wkt(rows_b.geometry.values))
+    walls_b = rows_b[rows_b.entity_subtype.isin(["WALL", "COLUMN"])]
+    openings = opening_shapes(rows_b[rows_b.entity_subtype.isin(OPENINGS)], walls_b)
+
+    stairs_by_floor = {f: union(s.g) for f, s in rows_b[rows_b.entity_subtype == "STAIRS"].groupby("floor_id")}
+    order = rows_b.groupby("floor_id").elevation.min().sort_values().index.tolist()
+    floor_below = dict(zip(order[1:], order[:-1]))
+
+    b = {"building_id": int(building_id), "apartments": []}
+    for apt in apartments:
+        rows = rows_b[rows_b.apartment_id == apt["id"]]
+        b["apartments"].append(build_apartment(apt["id"], rows, openings, stairs_by_floor, floor_below))
+    return b
+
+
+
 if __name__ == "__main__":
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    out = sys.argv[1] if len(sys.argv) > 1 else None
     path = "../Swiss_Buildings_Data/data.parquet"
     if not os.path.exists(path):
         pd.read_csv("../Swiss_Buildings_Data/geometries.csv.zip").to_parquet(path)
@@ -141,6 +163,24 @@ if __name__ == "__main__":
             "geometry", "elevation", "height"]
     keep = [[("entity_type", "in", ["area", "separator", "opening"])],   # this condition,
             [("entity_subtype", "in", sorted(FEATURES))]]                # OR this one
+
+    if out:
+        by_building = "../Swiss_Buildings_Data/data_by_building.parquet"
+        if not os.path.exists(by_building):
+            pd.read_parquet(path, columns=cols, filters=keep).sort_values("building_id", kind="stable").to_parquet(
+                by_building, row_group_size=20000, index=False)
+        ids = pd.read_parquet(by_building, columns=["building_id"]).building_id.unique().tolist()
+        building_id = random.choice(ids)
+        data = pd.read_parquet(by_building, filters=[("building_id", "==", building_id)]).reset_index(drop=True)
+        data = data.fillna({"elevation": 0, "height": 0, "apartment_id": "public"})
+        apartments = [{"id": apt_id, "idx": idx} for apt_id, idx in data.groupby("apartment_id").indices.items()]
+        b = make_building(building_id, apartments, data)
+        with open(out + ".tmp", "w") as f:
+            json.dump(b, f)
+        os.replace(out + ".tmp", out)
+        print(f"building {building_id}: {len(b['apartments'])} apartments written to {out}")
+        sys.exit(0)
+
     data = pd.read_parquet(path, columns=cols, filters=keep).reset_index(drop=True)
     data = data.fillna({"elevation": 0, "height": 0, "apartment_id": "public"})
 
@@ -158,22 +198,9 @@ if __name__ == "__main__":
         building_id = building_ids[i]
         apartments = buildings[building_id]
 
-        rows_b = data.iloc[np.concatenate([a["idx"] for a in apartments])].copy()
-        rows_b["g"] = shapely.make_valid(shapely.from_wkt(rows_b.geometry.values))
-        walls_b = rows_b[rows_b.entity_subtype.isin(["WALL", "COLUMN"])]
-        openings = opening_shapes(rows_b[rows_b.entity_subtype.isin(OPENINGS)], walls_b)
+        b = make_building(building_id, apartments, data)
 
-        
-        stairs_by_floor = {f: union(s.g) for f, s in rows_b[rows_b.entity_subtype == "STAIRS"].groupby("floor_id")}
-        order = rows_b.groupby("floor_id").elevation.min().sort_values().index.tolist()
-        floor_below = dict(zip(order[1:], order[:-1]))
-
-        b = {"building_id": int(building_id), "apartments": []}
-        for apt in apartments:                                       
-            rows = rows_b[rows_b.apartment_id == apt["id"]]
-            b["apartments"].append(build_apartment(apt["id"], rows, openings, stairs_by_floor, floor_below))
-
-        with open("../godot_sim_updated/godot-sim-4/server_data/draw.json", "w") as f:
+        with open("../godot_sim_updated/godot-sim-4/server_data/draw/draw.json", "w") as f:
             json.dump(b, f)
         print(f"building {i + 1}/{len(building_ids)} (id {building_id}): {len(apartments)} apartments written")
 

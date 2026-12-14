@@ -8,5 +8,5 @@ __pycache__/
 .grokbot_tmp/
 .vscode/
 ml/runs/
-server_data/*
-!server_data/draw.json
+*.json.tmp
+server_data/

@@ -12,6 +12,10 @@ const PORT = 9080
 const SimHost = preload("res://rl/sim_host.gd")
 const SimClient = preload("res://rl/sim_client.gd")
 var server_address = "127.0.0.1"
+var python = "python" if OS.get_name() == "Windows" else "python3"
+const ANALYZE_SCRIPT = "../../dataset_analysis/analyze.py"
+const READY_FOLDER = DATA_FOLDER + "draw/ready/"
+const READY_COUNT = 2
 const FINE_STEP = 0.01              
 const SEND_INTERVAL = 50
 const SETTLE_DELAY = 200
@@ -75,6 +79,7 @@ var players = {}
 var project = 0
 var project_file = ""
 var children = {}
+var making = 0
 var secret = PackedByteArray()
 var sim_host = null
 var sim_client = null
@@ -101,7 +106,6 @@ var info = Label.new()
 var size_boxes = []                 
 var sim_agents = SpinBox.new()
 var sim_label = Label.new()
-var sim_only = CheckBox.new()
 var sim_pause = Button.new()
 
 
@@ -166,6 +170,8 @@ func start_server():
 	multiplayer.peer_connected.connect(player_joined)
 	multiplayer.peer_disconnected.connect(player_left)
 	say("Server listening on port %d" % port)
+	if project == 0:
+		refill_ready()
 	if project != 0:
 		shut_down_when_empty()
 
@@ -354,21 +360,64 @@ func request_users():
 @rpc("any_peer", "call_remote", "reliable", 1)
 func create_project(title: String, members: Array):
 	var id = multiplayer.get_remote_sender_id()
+	var creator = players[id]
 	if title.strip_edges().is_empty():
 		return
 	var file = Crypto.new().generate_random_bytes(8).hex_encode()
-	DirAccess.make_dir_recursive_absolute(DATA_FOLDER + "draw")
+	var draw_path = DATA_FOLDER + "draw/" + file + ".json"
 	DirAccess.make_dir_recursive_absolute(DATA_FOLDER + "boxes")
-	FileAccess.open(DATA_FOLDER + "draw/" + file + ".json", FileAccess.WRITE).store_string('{"apartments": []}')
+	var ready = ready_files()
+	if ready.is_empty():
+		say("%s is creating %s, no ready building, making one now" % [creator, title])
+		var pid = make_building_file(draw_path)
+		while OS.is_process_running(pid):
+			await get_tree().create_timer(0.5).timeout
+	else:
+		DirAccess.rename_absolute(READY_FOLDER + ready[0], draw_path)
+	refill_ready()
+	if not FileAccess.file_exists(draw_path):
+		say("Making a building for %s failed (%s %s)" % [title, python, ANALYZE_SCRIPT])
+		if players.has(id):
+			show_message.rpc_id(id, "Could not make a building for %s" % title)
+		return
 	FileAccess.open(DATA_FOLDER + "boxes/" + file + ".json", FileAccess.WRITE).store_string("[]")
 	projects_db.query_with_bindings("INSERT INTO projects (name, building) VALUES (?, ?)", [title.strip_edges(), file])
 	var new_id = projects_db.last_insert_rowid
-	for user in [players[id]] + members:
+	for user in [creator] + members:
 		db.query_with_bindings("SELECT name FROM users WHERE name = ?", [str(user)])
 		if not db.query_result.is_empty():
 			projects_db.query_with_bindings("INSERT OR IGNORE INTO members (project, user) VALUES (?, ?)", [new_id, db.query_result[0].name])
-	say("%s created project %d (%s)" % [players[id], new_id, file])
-	send_projects(id)
+	say("%s created project %d (%s)" % [creator, new_id, file])
+	if players.has(id):
+		send_projects(id)
+
+
+func ready_files():
+	return Array(DirAccess.get_files_at(READY_FOLDER)).filter(func(f): return f.ends_with(".json"))
+
+
+func make_building_file(path):
+	var script = ProjectSettings.globalize_path("res://").path_join(ANALYZE_SCRIPT)
+	return OS.create_process(python, [script, ProjectSettings.globalize_path(path)])
+
+
+func refill_ready():
+	DirAccess.make_dir_recursive_absolute(READY_FOLDER)
+	for i in READY_COUNT - ready_files().size() - making:
+		make_ready()
+
+
+func make_ready():
+	making += 1
+	var pid = make_building_file(READY_FOLDER + Crypto.new().generate_random_bytes(8).hex_encode() + ".json")
+	while OS.is_process_running(pid):
+		await get_tree().create_timer(0.5).timeout
+	making -= 1
+
+
+@rpc("authority", "call_remote", "reliable", 1)
+func show_message(text):
+	status.text = text
 
 
 @rpc("authority", "call_remote", "reliable", 1)
@@ -389,8 +438,13 @@ func create_pressed():
 		if box.button_pressed:
 			members.append(box.text)
 	get_viewport().gui_release_focus()
+	if title_field.text.strip_edges().is_empty():
+		status.text = "Enter a project name"
+		return
 	create_project.rpc_id(1, title_field.text, members)
+	status.text = "Creating %s, this can take a while ..." % title_field.text
 	title_field.clear()
+	show_screen("projects")
 
 
 @rpc("any_peer", "call_remote", "reliable", 1)
@@ -441,6 +495,7 @@ func show_projects(list):
 			status.text = "Loading %s ..." % entry.name
 			open_project.rpc_id(1, entry.id))
 		project_list.add_child(button)
+	status.text = ""
 	show_screen("projects")
 
 
@@ -739,16 +794,12 @@ func make_sim_ui(rows):
 	sim_row.add_child(sim_agents)
 	sim_pause.text = "Pause"
 	for action in [["Run on server", run_sim_pressed], ["Pause", toggle_sim_pause], ["Reset", func(): sim_client.command("reset")],
-			["Stop", func(): sim_client.command("stop")], ["Clear sim boxes", func(): sim_client.clear_private()]]:
+			["Stop", func(): sim_client.command("stop")]]:
 		var button = sim_pause if action[0] == "Pause" else Button.new()
 		button.text = action[0]
 		button.focus_mode = Control.FOCUS_NONE
 		button.pressed.connect(action[1])
 		sim_row.add_child(button)
-	sim_only.text = "Sim-only box"
-	sim_only.focus_mode = Control.FOCUS_NONE
-	sim_only.tooltip_text = "New boxes go only into your own server simulation instead of the shared scene"
-	sim_row.add_child(sim_only)
 	rows.add_child(sim_label)
 	update_sim_ui()
 
@@ -1180,10 +1231,6 @@ func place_box(mouse):
 	if pos == null or not fits(ghost.mesh.size, pos, ghost.rotation.y):
 		return                           
 	stop_placing()
-	if sim_only.button_pressed:
-		sim_client.add_private_box(ghost.mesh.size, pos, ghost.rotation.y)
-		update_info("Sim-only box added: only your server simulation sees it")
-		return
 	request_add.rpc_id(1, ghost.mesh.size, pos, ghost.rotation.y)
 
 
