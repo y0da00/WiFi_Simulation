@@ -288,7 +288,11 @@ var origin := Vector2.ZERO
 var width := 0
 var height := 0
 var floors := []
-var stairs := []
+var touching_cache := {}
+var stairs := []:
+	set(value):
+		stairs = value
+		touching_cache = {}
 var segments := []
 var connection_segments := {}
 var connection_notes := []
@@ -311,6 +315,7 @@ func build(loader, mode := -1) -> void:
 	height = int(ceil(rect.size.y / CELL)) + 1
 	floors.clear()
 	stairs.clear()
+	touching_cache = {}
 	area_cache = {}
 	base_raw = {}
 	base_free = {}
@@ -1200,10 +1205,14 @@ func stair_seeds(f: Floor) -> Dictionary:
 
 
 func stairs_touching(floor_index: int) -> Array:
+	var cached = touching_cache.get(floor_index)
+	if cached != null:
+		return cached
 	var result = []
 	for s in stairs:
 		if s.lo == floor_index or s.hi == floor_index:
 			result.append(s)
+	touching_cache[floor_index] = result
 	return result
 
 

@@ -57,6 +57,7 @@ const STEP_MARGIN = 100
 
 enum Knowledge {FAMILIAR, PARTIAL, UNFAMILIAR}
 const KNOWLEDGE_NAMES = ["familiar", "partial", "unfamiliar"]
+const EMPTY_TOKEN = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 var world
 var agent: CharacterBody3D
@@ -117,6 +118,18 @@ var dormant := false
 var drill_exit_time := -1.0
 var policy_state := PackedFloat32Array()
 var prev_action := [0.0, 0.0, 0.0]
+
+static var ray_dirs := PackedVector2Array()
+
+
+static func ensure_ray_dirs() -> void:
+	if ray_dirs.size() == RAY_COUNT:
+		return
+	var dirs := PackedVector2Array()
+	for k in RAY_COUNT:
+		var angle := TAU * float(k) / float(RAY_COUNT)
+		dirs.append(Vector2(-sin(angle), cos(angle)))
+	ray_dirs = dirs
 
 
 func _ready() -> void:
@@ -660,6 +673,16 @@ func get_obs() -> Dictionary:
 	return {"obs": obs, "critic": critic_observation()}
 
 
+func get_actor_obs() -> Array:
+	if world == null or nav == null or nav_floor == null or dormant or retired:
+		return zero_array(OBS_SIZE)
+	var obs := []
+	obs.append_array(ray_observation())
+	obs.append_array(entity_observation())
+	obs.append_array(proprio_observation())
+	return obs
+
+
 func ray_observation() -> Array:
 	var values := []
 	ray_hits.clear()
@@ -681,10 +704,40 @@ func ray_observation() -> Array:
 	var has_floor_exits: bool = stair == null and not open_exits_on_floor().is_empty()
 	var check_stairs_down: bool = stair == null and nav.multifloor and not nav_floor.stairs_out.is_empty()
 	var cur_along: float = stair.toward(stair.along(pos)) if stair != null else 0.0
+	var on_stair: bool = stair != null
+	var band_reach: float = nav.STAIR_BAND_REACH
+	var stair_list := []
+	var stair_src := PackedVector2Array()
+	if check_stairs_down:
+		var reach := RAY_LENGTH + RAY_MARCH_STEP + 1.0
+		for s in nav_floor.stairs_out:
+			if s.d_foot == INF:
+				continue
+			var sp: Vector2 = s.src_point()
+			var half_run: float = s.run * 0.5
+			var mid: Vector2 = s.mid_low + s.u * half_run
+			var half_len: float = half_run + band_reach
+			var half_wide: float = s.width * 0.5 + 0.15
+			var bound := sqrt(half_len * half_len + half_wide * half_wide)
+			if pos.distance_to(mid) <= reach + bound or pos.distance_to(sp) <= reach + 0.55:
+				stair_list.append(s)
+				stair_src.append(sp)
+	var stair_count := stair_list.size()
+	var exit_arr: PackedByteArray = nav_floor.exit
+	var door_arr: PackedInt32Array = nav_floor.door_of
+	var ox: float = nav.origin.x
+	var oy: float = nav.origin.y
+	var gw: int = nav.width
+	var gh: int = nav.height
+	var cell: float = nav.CELL
+	ensure_ray_dirs()
+	var yaw: float = agent.heading_yaw()
+	var axis_f := Vector2(-sin(yaw), -cos(yaw))
+	var axis_r := Vector2(cos(yaw), -sin(yaw))
 
 	for k in RAY_COUNT:
-		var angle := TAU * float(k) / float(RAY_COUNT)
-		var dir2 := to_world(Vector2(-sin(angle), cos(angle)))
+		var l: Vector2 = ray_dirs[k]
+		var dir2: Vector2 = axis_r * l.x + axis_f * l.y
 		query.to = from + Vector3(dir2.x, 0.0, dir2.y) * RAY_LENGTH
 		var hit := space.intersect_ray(query)
 		var phys_dist := RAY_LENGTH
@@ -704,27 +757,38 @@ func ray_observation() -> Array:
 		var exit_dist := INF
 		var stair_dist := INF
 		var door_cell_dist := INF
+		var exit_open := has_floor_exits
+		var door_open := not on_stair
+		var stair_open := stair_count > 0
 		var t := RAY_MARCH_STEP
 		while t <= phys_dist + 0.001:
 			var sample_t := minf(t, phys_dist)
 			var p := pos + dir2 * sample_t
-			if stair != null:
-				if stair_dist == INF and stair.inside(p, 0.15) and stair.toward(stair.along(p)) < cur_along - 0.05:
+			if on_stair:
+				if stair.inside(p, 0.15) and stair.toward(stair.along(p)) < cur_along - 0.05:
 					stair_dist = sample_t
+					break
 			else:
-				var idx: int = nav.cell_at(p)
-				if idx >= 0:
-					if has_floor_exits and exit_dist == INF and nav_floor.exit[idx] == 1:
-						exit_dist = sample_t
-					if door_cell_dist == INF and nav_floor.door_of[idx] >= 0:
-						door_cell_dist = sample_t
-				if check_stairs_down and stair_dist == INF:
-					for s in nav_floor.stairs_out:
-						if s.d_foot == INF:
-							continue
-						if s.in_band(p, floor_index, nav.STAIR_BAND_REACH, 0.15) or s.inside(p, 0.15) or p.distance_to(s.src_point()) <= 0.55:
+				if exit_open or door_open:
+					var cx := int(floorf((p.x - ox) / cell))
+					var cy := int(floorf((p.y - oy) / cell))
+					if cx >= 0 and cy >= 0 and cx < gw and cy < gh:
+						var idx := cy * gw + cx
+						if exit_open and exit_arr[idx] == 1:
+							exit_dist = sample_t
+							exit_open = false
+						if door_open and door_arr[idx] >= 0:
+							door_cell_dist = sample_t
+							door_open = false
+				if stair_open:
+					for j in stair_count:
+						var s = stair_list[j]
+						if s.in_band(p, floor_index, band_reach, 0.15) or s.inside(p, 0.15) or p.distance_to(stair_src[j]) <= 0.55:
 							stair_dist = sample_t
+							stair_open = false
 							break
+				if not exit_open and not door_open and not stair_open:
+					break
 			if t >= phys_dist:
 				break
 			t += RAY_MARCH_STEP
@@ -789,7 +853,8 @@ func entity_observation() -> Array:
 			nearby_agents.append([d2, other])
 	nearby_agents.sort_custom(func(a, b): return a[0] < b[0])
 	visible_neighbors.clear()
-	for entry in nearby_agents.slice(0, SIGHT_CHECKS):
+	for i in mini(nearby_agents.size(), SIGHT_CHECKS):
+		var entry: Array = nearby_agents[i]
 		if visible_neighbors.size() >= MAX_AGENT_TOKENS:
 			break
 		if not in_sight(entry[1].agent):
@@ -829,10 +894,11 @@ func entity_observation() -> Array:
 				if s.d_foot == INF:
 					continue
 				var in_b: bool = s.in_band(pos, floor_index, nav.STAIR_BAND_REACH, 0.2)
-				var pt: Vector2 = s.src_entry() if in_b else s.src_point()
+				var src_pt: Vector2 = s.src_point()
+				var pt: Vector2 = s.src_entry() if in_b else src_pt
 				var d2 := pos.distance_squared_to(pt)
 				if d2 <= r2:
-					nearby_stairs.append([d2, pt, in_b, s.src_point()])
+					nearby_stairs.append([d2, pt, in_b, src_pt])
 			nearby_stairs.sort_custom(func(a, b): return a[0] < b[0])
 			var stair_added := 0
 			for entry in nearby_stairs:
@@ -841,7 +907,7 @@ func entity_observation() -> Array:
 				var pt: Vector2 = entry[1]
 				var in_b: bool = entry[2]
 				var check_pt: Vector2 = entry[3]
-				if not in_b and not nav.line_clear(nav_floor, pos, check_pt) and not point_in_sight(check_pt, nav_floor.y):
+				if not in_b and not point_in_sight(check_pt, nav_floor.y) and not nav.line_clear(nav_floor, pos, check_pt):
 					continue
 				tokens.append(make_token(world_to_local(pt - pos), sqrt(entry[0]), Vector2.ZERO, 2))
 				stair_added += 1
@@ -867,7 +933,7 @@ func entity_observation() -> Array:
 		if j < tokens.size():
 			values.append_array(tokens[j])
 		else:
-			values.append_array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+			values.append_array(EMPTY_TOKEN)
 	return values
 
 
@@ -1010,7 +1076,7 @@ func visible_exit(pos: Vector2) -> Dictionary:
 	for target in list:
 		var dist := pos.distance_to(target)
 		if dist <= EXIT_SIGHT_RADIUS and dist < best_dist:
-			if nav.line_clear(nav_floor, pos, target) or point_in_sight(target, nav_floor.y):
+			if point_in_sight(target, nav_floor.y) or nav.line_clear(nav_floor, pos, target):
 				best_dist = dist
 				best_pos = target
 	return {"visible": best_dist < INF, "position": best_pos, "distance": best_dist}
@@ -1087,7 +1153,7 @@ func set_action(action) -> void:
 func policy_action(policy) -> Array:
 	if policy == null or dormant or retired:
 		return [0.0, 0.0, 0.0]
-	var obs: Array = get_obs()["obs"]
+	var obs: Array = get_actor_obs()
 	if policy.is_recurrent():
 		if policy_state.is_empty():
 			policy_state = policy.initial_state()

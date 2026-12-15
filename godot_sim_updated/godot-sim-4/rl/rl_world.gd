@@ -100,6 +100,8 @@ var sim_link
 var sim_time := 0.0
 var user_objects := []
 var object_root: Node3D
+var perceive_buffer := []
+var stagger := true
 
 @onready var sync = $Sync
 
@@ -111,6 +113,7 @@ func _ready() -> void:
 	training = args.has("port") and not args.has("standalone")
 	action_repeat = max(int(args.get("action_repeat", str(sync.action_repeat))), 1)
 	episode_steps = max(int(args.get("episode_steps", str(DEFAULT_EPISODE_STEPS))), 10)
+	stagger = not args.has("stagger") or flag_enabled("stagger")
 	multifloor_mode = parse_mode(str(args.get("multifloor", "auto")).to_lower())
 	if not training:
 		sync.control_mode = Sync.ControlModes.HUMAN
@@ -361,7 +364,8 @@ func stair_ray_mask(stair) -> int:
 
 
 func perceivable(c) -> Array:
-	var members = []
+	var members = perceive_buffer
+	members.clear()
 	for other in agents_on_floor(c.floor_index):
 		if is_instance_valid(other.agent) and not other.agent.fallen:
 			members.append(other)
@@ -382,11 +386,10 @@ func perceivable(c) -> Array:
 	if extra.is_empty():
 		return members
 	var y = c.agent.global_position.y
-	var result = members.duplicate()
 	for other in extra:
 		if is_instance_valid(other.agent) and not other.agent.fallen and abs(other.agent.global_position.y - y) <= STAIR_VERTICAL_REACH:
-			result.append(other)
-	return result
+			members.append(other)
+	return members
 
 
 func move_agent_floor(controller, from_floor: int, to_floor: int) -> void:
@@ -744,7 +747,7 @@ func roll_active(controller) -> bool:
 func open_exits(floor_index: int) -> Array:
 	if nav == null or floor_index < 0 or floor_index >= nav.floors.size():
 		return []
-	return nav.floors[floor_index].exits.duplicate()
+	return nav.floors[floor_index].exits
 
 
 func spawn_floor_choices() -> Array:
@@ -890,10 +893,12 @@ func _physics_process(delta: float) -> void:
 	frame += 1
 	if headless and not drill and frame % REPORT_FRAMES == 0:
 		print_progress()
-	if frame % action_repeat != 0:
+	if not stagger and frame % action_repeat != 0:
 		return
 	for c in controllers.duplicate():
 		if c.retired:
+			continue
+		if stagger and (frame + maxi(c.slot, 0)) % action_repeat != 0:
 			continue
 		var move
 		if driver == Driver.MANUAL and viewer and c == viewer.controller():

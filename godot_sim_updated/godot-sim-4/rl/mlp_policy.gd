@@ -1,41 +1,121 @@
 extends RefCounted
 
-var layers := []
-var obs_size := 0
-var action_size := 0
-var source := ""
-var error := ""
+const ACT_NONE: int = 0
+const ACT_RELU: int = 1
+const ACT_TANH: int = 2
 
-var recurrent := false
-var rays := 24
-var ray_channels := 5
-var entities := 12
-var entity_features := 11
-var proprio := 17
-var hidden_size := 96
-var core_input_size := 145
 
-var obs_mean := PackedFloat32Array()
-var obs_std := PackedFloat32Array()
-var obs_clip := 10.0
+class PackedLinear:
+	var blocks: Array[Projection] = []
+	var bias: Array[Vector4] = []
+	var out_v4: Array[Vector4] = []
+	var out_dim: int = 0
+	var in_dim: int = 0
+	var out_blocks: int = 0
+	var in_blocks: int = 0
+	var act_code: int = 0
 
-var geo_convs := []
-var geo_linear := {}
-var ent_phi := []
-var ent_rho := {}
-var gru_w_ih := PackedFloat32Array()
-var gru_w_hh := PackedFloat32Array()
-var gru_b_ih := PackedFloat32Array()
-var gru_b_hh := PackedFloat32Array()
-var actor_layers := []
+
+class PackedConv:
+	var blocks: Array[Projection] = []
+	var bias: Array[Vector4] = []
+	var gather_idx: PackedInt32Array = PackedInt32Array()
+	var im2col_v4: Array[Vector4] = []
+	var out_v4: Array[Vector4] = []
+	var out_ch: int = 0
+	var in_ch: int = 0
+	var kernel: int = 0
+	var length: int = 0
+	var out_blocks: int = 0
+	var in_ch_blocks: int = 0
+	var im2col_blocks: int = 0
+	var act_code: int = 0
+
+
+var layers: Array = []
+var obs_size: int = 0
+var action_size: int = 0
+var source: String = ""
+var error: String = ""
+
+var recurrent: bool = false
+var rays: int = 24
+var ray_channels: int = 5
+var entities: int = 12
+var entity_features: int = 11
+var proprio: int = 17
+var hidden_size: int = 96
+var core_input_size: int = 145
+
+var obs_mean: PackedFloat32Array = PackedFloat32Array()
+var obs_std: PackedFloat32Array = PackedFloat32Array()
+var obs_clip: float = 10.0
+
+var geo_convs: Array = []
+var geo_linear: Dictionary = {}
+var ent_phi: Array = []
+var ent_rho: Dictionary = {}
+var gru_w_ih: PackedFloat32Array = PackedFloat32Array()
+var gru_w_hh: PackedFloat32Array = PackedFloat32Array()
+var gru_b_ih: PackedFloat32Array = PackedFloat32Array()
+var gru_b_hh: PackedFloat32Array = PackedFloat32Array()
+var actor_layers: Array = []
+
+var allow_native: bool = true
+var native: Object = null
+
+var _obs_buf: PackedFloat32Array = PackedFloat32Array()
+var _obs_safe_std: PackedFloat32Array = PackedFloat32Array()
+var _ray_ch_blocks: int = 0
+var _conv_in_v4: Array[Vector4] = []
+var _geo_convs: Array[PackedConv] = []
+var _geo_linear: PackedLinear = null
+var _ent_offset: int = 0
+var _ent_tok_blocks: int = 0
+var _ent_tok_v4: Array[Vector4] = []
+var _ent_phi: Array[PackedLinear] = []
+var _phi_dim: int = 0
+var _phi_blocks: int = 0
+var _sum_pool_v4: Array[Vector4] = []
+var _max_pool_v4: Array[Vector4] = []
+var _pooled_v4: Array[Vector4] = []
+var _ent_rho: PackedLinear = null
+var _proprio_offset: int = 0
+var _geo_out_blocks: int = 0
+var _ent_out_blocks: int = 0
+var _proprio_blocks: int = 0
+var _core_in_blocks: int = 0
+var _core_in_v4: Array[Vector4] = []
+var _h_blocks: int = 0
+var _h_v4: Array[Vector4] = []
+var _h_next_v4: Array[Vector4] = []
+var _gru_w_ih_r: Array[Projection] = []
+var _gru_w_ih_z: Array[Projection] = []
+var _gru_w_ih_n: Array[Projection] = []
+var _gru_w_hh_r: Array[Projection] = []
+var _gru_w_hh_z: Array[Projection] = []
+var _gru_w_hh_n: Array[Projection] = []
+var _gru_b_r: Array[Vector4] = []
+var _gru_b_z: Array[Vector4] = []
+var _gru_b_ih_n: Array[Vector4] = []
+var _gru_b_hh_n: Array[Vector4] = []
+var _gru_r_v4: Array[Vector4] = []
+var _gru_z_v4: Array[Vector4] = []
+var _gru_ni_v4: Array[Vector4] = []
+var _gru_nh_v4: Array[Vector4] = []
+var _actor_layers: Array[PackedLinear] = []
+var _legacy_layers: Array[PackedLinear] = []
+var _legacy_in_v4: Array[Vector4] = []
 
 
 func clear_state() -> void:
+	native = null
 	layers.clear()
 	obs_size = 0
 	action_size = 0
 	error = ""
 	recurrent = false
+	obs_clip = 10.0
 	geo_convs.clear()
 	geo_linear = {}
 	ent_phi.clear()
@@ -47,14 +127,235 @@ func clear_state() -> void:
 	gru_w_hh = PackedFloat32Array()
 	gru_b_ih = PackedFloat32Array()
 	gru_b_hh = PackedFloat32Array()
+	_obs_buf = PackedFloat32Array()
+	_obs_safe_std = PackedFloat32Array()
+	_ray_ch_blocks = 0
+	_conv_in_v4.clear()
+	_geo_convs.clear()
+	_geo_linear = null
+	_ent_offset = 0
+	_ent_tok_blocks = 0
+	_ent_tok_v4.clear()
+	_ent_phi.clear()
+	_phi_dim = 0
+	_phi_blocks = 0
+	_sum_pool_v4.clear()
+	_max_pool_v4.clear()
+	_pooled_v4.clear()
+	_ent_rho = null
+	_proprio_offset = 0
+	_geo_out_blocks = 0
+	_ent_out_blocks = 0
+	_proprio_blocks = 0
+	_core_in_blocks = 0
+	_core_in_v4.clear()
+	_h_blocks = 0
+	_h_v4.clear()
+	_h_next_v4.clear()
+	_gru_w_ih_r.clear()
+	_gru_w_ih_z.clear()
+	_gru_w_ih_n.clear()
+	_gru_w_hh_r.clear()
+	_gru_w_hh_z.clear()
+	_gru_w_hh_n.clear()
+	_gru_b_r.clear()
+	_gru_b_z.clear()
+	_gru_b_ih_n.clear()
+	_gru_b_hh_n.clear()
+	_gru_r_v4.clear()
+	_gru_z_v4.clear()
+	_gru_ni_v4.clear()
+	_gru_nh_v4.clear()
+	_actor_layers.clear()
+	_legacy_layers.clear()
+	_legacy_in_v4.clear()
+
+
+func _parse_activation(act_name: String) -> int:
+	if act_name == "relu":
+		return ACT_RELU
+	if act_name == "tanh":
+		return ACT_TANH
+	return ACT_NONE
+
+
+func _identity_col_map(in_dim: int) -> PackedInt32Array:
+	var in_blocks: int = (in_dim + 3) >> 2
+	var col_map := PackedInt32Array()
+	col_map.resize(in_blocks << 2)
+	col_map.fill(-1)
+	for i in in_dim:
+		col_map[i] = i
+	return col_map
+
+
+func _pack_matrix_mapped(
+	flat_w: PackedFloat32Array,
+	out_dim: int,
+	src_in_dim: int,
+	row_offset: int,
+	col_map: PackedInt32Array
+) -> Array[Projection]:
+	var out_blocks: int = (out_dim + 3) >> 2
+	var in_blocks: int = col_map.size() >> 2
+	var blocks: Array[Projection] = []
+	blocks.resize(out_blocks * in_blocks)
+	for ob in out_blocks:
+		var r0: int = ob << 2
+		var r1: int = r0 + 1
+		var r2: int = r0 + 2
+		var r3: int = r0 + 3
+		var b0: int = (row_offset + r0) * src_in_dim if r0 < out_dim else -1
+		var b1: int = (row_offset + r1) * src_in_dim if r1 < out_dim else -1
+		var b2: int = (row_offset + r2) * src_in_dim if r2 < out_dim else -1
+		var b3: int = (row_offset + r3) * src_in_dim if r3 < out_dim else -1
+		var dst_row: int = ob * in_blocks
+		for ib in in_blocks:
+			var cm_base: int = ib << 2
+			var c0: int = col_map[cm_base]
+			var c1: int = col_map[cm_base + 1]
+			var c2: int = col_map[cm_base + 2]
+			var c3: int = col_map[cm_base + 3]
+			var col0: Vector4 = Vector4(
+				flat_w[b0 + c0] if (b0 >= 0 and c0 >= 0) else 0.0,
+				flat_w[b1 + c0] if (b1 >= 0 and c0 >= 0) else 0.0,
+				flat_w[b2 + c0] if (b2 >= 0 and c0 >= 0) else 0.0,
+				flat_w[b3 + c0] if (b3 >= 0 and c0 >= 0) else 0.0
+			)
+			var col1: Vector4 = Vector4(
+				flat_w[b0 + c1] if (b0 >= 0 and c1 >= 0) else 0.0,
+				flat_w[b1 + c1] if (b1 >= 0 and c1 >= 0) else 0.0,
+				flat_w[b2 + c1] if (b2 >= 0 and c1 >= 0) else 0.0,
+				flat_w[b3 + c1] if (b3 >= 0 and c1 >= 0) else 0.0
+			)
+			var col2: Vector4 = Vector4(
+				flat_w[b0 + c2] if (b0 >= 0 and c2 >= 0) else 0.0,
+				flat_w[b1 + c2] if (b1 >= 0 and c2 >= 0) else 0.0,
+				flat_w[b2 + c2] if (b2 >= 0 and c2 >= 0) else 0.0,
+				flat_w[b3 + c2] if (b3 >= 0 and c2 >= 0) else 0.0
+			)
+			var col3: Vector4 = Vector4(
+				flat_w[b0 + c3] if (b0 >= 0 and c3 >= 0) else 0.0,
+				flat_w[b1 + c3] if (b1 >= 0 and c3 >= 0) else 0.0,
+				flat_w[b2 + c3] if (b2 >= 0 and c3 >= 0) else 0.0,
+				flat_w[b3 + c3] if (b3 >= 0 and c3 >= 0) else 0.0
+			)
+			blocks[dst_row + ib] = Projection(col0, col1, col2, col3)
+	return blocks
+
+
+func _pack_bias(bias: PackedFloat32Array, dim: int, offset: int = 0) -> Array[Vector4]:
+	var blocks: int = (dim + 3) >> 2
+	var out: Array[Vector4] = []
+	out.resize(blocks)
+	for b in blocks:
+		var i: int = b << 2
+		out[b] = Vector4(
+			bias[offset + i] if i < dim else 0.0,
+			bias[offset + i + 1] if i + 1 < dim else 0.0,
+			bias[offset + i + 2] if i + 2 < dim else 0.0,
+			bias[offset + i + 3] if i + 3 < dim else 0.0
+		)
+	return out
+
+
+func _pack_bias_sum(
+	b_a: PackedFloat32Array,
+	b_b: PackedFloat32Array,
+	dim: int,
+	offset: int
+) -> Array[Vector4]:
+	var blocks: int = (dim + 3) >> 2
+	var out: Array[Vector4] = []
+	out.resize(blocks)
+	for b in blocks:
+		var i: int = b << 2
+		out[b] = Vector4(
+			(b_a[offset + i] + b_b[offset + i]) if i < dim else 0.0,
+			(b_a[offset + i + 1] + b_b[offset + i + 1]) if i + 1 < dim else 0.0,
+			(b_a[offset + i + 2] + b_b[offset + i + 2]) if i + 2 < dim else 0.0,
+			(b_a[offset + i + 3] + b_b[offset + i + 3]) if i + 3 < dim else 0.0
+		)
+	return out
+
+
+func _build_packed_linear_mapped(layer: Dictionary, col_map: PackedInt32Array) -> PackedLinear:
+	var pl := PackedLinear.new()
+	var out_dim: int = int(layer["out_dim"])
+	var in_dim: int = int(layer["in_dim"])
+	var flat_w: PackedFloat32Array = layer["weight"]
+	var bias: PackedFloat32Array = layer["bias"]
+	pl.out_dim = out_dim
+	pl.in_dim = in_dim
+	pl.out_blocks = (out_dim + 3) >> 2
+	pl.in_blocks = col_map.size() >> 2
+	pl.act_code = _parse_activation(str(layer["activation"]))
+	pl.blocks = _pack_matrix_mapped(flat_w, out_dim, in_dim, 0, col_map)
+	pl.bias = _pack_bias(bias, out_dim, 0)
+	pl.out_v4.resize(pl.out_blocks)
+	return pl
+
+
+func _build_packed_linear(layer: Dictionary) -> PackedLinear:
+	var in_dim: int = int(layer["in_dim"])
+	return _build_packed_linear_mapped(layer, _identity_col_map(in_dim))
+
+
+func _build_packed_conv(conv: Dictionary, length: int) -> PackedConv:
+	var pc := PackedConv.new()
+	var out_ch: int = int(conv["out_ch"])
+	var in_ch: int = int(conv["in_ch"])
+	var kernel: int = int(conv["kernel"])
+	var pad: int = kernel >> 1
+	var flat_w: PackedFloat32Array = conv["weight"]
+	var bias: PackedFloat32Array = conv["bias"]
+	var out_blocks: int = (out_ch + 3) >> 2
+	var in_ch_blocks: int = (in_ch + 3) >> 2
+	var im2col_blocks: int = kernel * in_ch_blocks
+	pc.out_ch = out_ch
+	pc.in_ch = in_ch
+	pc.kernel = kernel
+	pc.length = length
+	pc.out_blocks = out_blocks
+	pc.in_ch_blocks = in_ch_blocks
+	pc.im2col_blocks = im2col_blocks
+	pc.act_code = _parse_activation(str(conv["activation"]))
+	var col_map := PackedInt32Array()
+	col_map.resize(im2col_blocks << 2)
+	col_map.fill(-1)
+	var t: int = 0
+	for tap in kernel:
+		for ib in in_ch_blocks:
+			var cm_base: int = t << 2
+			var ic_base: int = ib << 2
+			for m in 4:
+				var ic: int = ic_base + m
+				if ic < in_ch:
+					col_map[cm_base + m] = ic * kernel + tap
+			t += 1
+	pc.blocks = _pack_matrix_mapped(flat_w, out_ch, in_ch * kernel, 0, col_map)
+	pc.bias = _pack_bias(bias, out_ch, 0)
+	pc.gather_idx.resize(length * im2col_blocks)
+	if length > 0:
+		var pos: int = 0
+		for k in length:
+			for tap in kernel:
+				var src_k: int = posmod(k + tap - pad, length)
+				var src_base: int = src_k * in_ch_blocks
+				for ib in in_ch_blocks:
+					pc.gather_idx[pos] = src_base + ib
+					pos += 1
+	pc.im2col_v4.resize(im2col_blocks)
+	pc.out_v4.resize(length * out_blocks)
+	return pc
 
 
 func parse_matrix(rows: Array) -> Dictionary:
-	var out_dim := rows.size()
-	var in_dim: int = rows[0].size() if out_dim > 0 else 0
+	var out_dim: int = rows.size()
+	var in_dim: int = (rows[0] as Array).size() if out_dim > 0 else 0
 	var flat := PackedFloat32Array()
 	flat.resize(out_dim * in_dim)
-	var pos := 0
+	var pos: int = 0
 	for r in out_dim:
 		var row: Array = rows[r]
 		for c in in_dim:
@@ -64,7 +365,7 @@ func parse_matrix(rows: Array) -> Dictionary:
 
 
 func parse_linear(d: Dictionary) -> Dictionary:
-	var m := parse_matrix(d["weight"])
+	var m: Dictionary = parse_matrix(d["weight"])
 	var bias := PackedFloat32Array(d["bias"])
 	return {
 		"weight": m["weight"],
@@ -77,12 +378,12 @@ func parse_linear(d: Dictionary) -> Dictionary:
 
 func parse_conv(d: Dictionary) -> Dictionary:
 	var w3: Array = d["weight"]
-	var out_ch := w3.size()
-	var in_ch: int = w3[0].size() if out_ch > 0 else 0
-	var kernel: int = int(d.get("kernel", w3[0][0].size() if in_ch > 0 else 0))
+	var out_ch: int = w3.size()
+	var in_ch: int = (w3[0] as Array).size() if out_ch > 0 else 0
+	var kernel: int = int(d.get("kernel", (w3[0][0] as Array).size() if in_ch > 0 else 0))
 	var flat := PackedFloat32Array()
 	flat.resize(out_ch * in_ch * kernel)
-	var pos := 0
+	var pos: int = 0
 	for o in out_ch:
 		var w2: Array = w3[o]
 		for ic in in_ch:
@@ -106,38 +407,50 @@ func load_file(path: String) -> bool:
 	if not FileAccess.file_exists(path):
 		error = "no policy file at %s" % path
 		return false
-	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not parsed is Dictionary:
 		error = "policy file %s is not a valid JSON object" % path
 		return false
-	if str(parsed.get("format", "")) == "evac_recurrent_v1":
-		return load_recurrent(parsed)
-	if parsed.has("layers"):
-		return load_legacy(parsed)
+	var data: Dictionary = parsed
+	if str(data.get("format", "")) == "evac_recurrent_v1":
+		return load_recurrent(data)
+	if data.has("layers"):
+		return load_legacy(data)
 	error = "policy file %s is not a recognized policy export" % path
 	return false
 
 
 func load_legacy(parsed: Dictionary) -> bool:
 	recurrent = false
-	for layer in parsed["layers"]:
-		var weights := []
-		for row in layer["weight"]:
+	var raw_layers: Array = parsed["layers"]
+	for layer_var: Variant in raw_layers:
+		var layer: Dictionary = layer_var
+		var raw_weights: Array = layer["weight"]
+		var weights: Array = []
+		for row_var: Variant in raw_weights:
+			var row: Array = row_var
 			weights.append(PackedFloat32Array(row))
 		layers.append({
 			"weight": weights,
 			"bias": PackedFloat32Array(layer["bias"]),
 			"activation": str(layer.get("activation", "")),
 		})
+		_legacy_layers.append(_build_packed_linear(parse_linear(layer)))
 	obs_size = int(parsed.get("obs_size", 0))
-	if obs_size <= 0 and not layers.is_empty() and not layers[0]["weight"].is_empty():
-		obs_size = layers[0]["weight"][0].size()
-	action_size = layers[-1]["bias"].size() if not layers.is_empty() else 0
+	if obs_size <= 0 and not layers.is_empty():
+		var first_w: Array = layers[0]["weight"]
+		if not first_w.is_empty():
+			var first_row: PackedFloat32Array = first_w[0]
+			obs_size = first_row.size()
+	action_size = (layers[-1]["bias"] as PackedFloat32Array).size() if not layers.is_empty() else 0
+	if not _legacy_layers.is_empty():
+		_legacy_in_v4.resize(_legacy_layers[0].in_blocks)
 	return true
 
 
 func load_recurrent(parsed: Dictionary) -> bool:
-	for req in ["geometry", "entity", "core", "actor"]:
+	var req_keys: Array[String] = ["geometry", "entity", "core", "actor"]
+	for req: String in req_keys:
 		if not parsed.has(req):
 			error = "policy file %s missing key %s" % [source, req]
 			return false
@@ -162,16 +475,79 @@ func load_recurrent(parsed: Dictionary) -> bool:
 	if obs_std.size() != obs_size:
 		obs_std.resize(obs_size)
 		obs_std.fill(1.0)
+	_obs_buf.resize(obs_size)
+	_obs_safe_std.resize(obs_size)
+	for i in obs_size:
+		var s: float = obs_std[i]
+		_obs_safe_std[i] = s if s != 0.0 else 1.0
+
+	_ray_ch_blocks = (ray_channels + 3) >> 2
+	_conv_in_v4.resize(rays * _ray_ch_blocks)
 
 	var geo: Dictionary = parsed["geometry"]
-	for c in geo["conv"]:
-		geo_convs.append(parse_conv(c))
+	var raw_convs: Array = geo["conv"]
+	var last_ch: int = ray_channels
+	for c_var: Variant in raw_convs:
+		var c_dict: Dictionary = parse_conv(c_var as Dictionary)
+		geo_convs.append(c_dict)
+		var pc: PackedConv = _build_packed_conv(c_dict, rays)
+		_geo_convs.append(pc)
+		last_ch = pc.out_ch
+
 	geo_linear = parse_linear(geo["linear"])
+	var geo_in_dim: int = int(geo_linear["in_dim"])
+	var last_ch_blocks: int = (last_ch + 3) >> 2
+	var geo_col_map := PackedInt32Array()
+	geo_col_map.resize((rays * last_ch_blocks) << 2)
+	geo_col_map.fill(-1)
+	for k in rays:
+		for ob in last_ch_blocks:
+			var cm_base: int = (k * last_ch_blocks + ob) << 2
+			var o_base: int = ob << 2
+			for m in 4:
+				var o: int = o_base + m
+				if o < last_ch:
+					var col: int = o * rays + k
+					if col < geo_in_dim:
+						geo_col_map[cm_base + m] = col
+	_geo_linear = _build_packed_linear_mapped(geo_linear, geo_col_map)
+
+	_ent_offset = rays * ray_channels
+	_ent_tok_blocks = (entity_features + 3) >> 2
+	_ent_tok_v4.resize(_ent_tok_blocks)
 
 	var ent: Dictionary = parsed["entity"]
-	for p in ent["phi"]:
-		ent_phi.append(parse_linear(p))
+	var raw_phi: Array = ent["phi"]
+	for p_var: Variant in raw_phi:
+		var p_dict: Dictionary = parse_linear(p_var as Dictionary)
+		ent_phi.append(p_dict)
+		_ent_phi.append(_build_packed_linear(p_dict))
+	_phi_dim = _ent_phi[-1].out_dim if not _ent_phi.is_empty() else entity_features
+	_phi_blocks = (_phi_dim + 3) >> 2
+	_sum_pool_v4.resize(_phi_blocks)
+	_max_pool_v4.resize(_phi_blocks)
+	_pooled_v4.resize(_phi_blocks << 1)
+
 	ent_rho = parse_linear(ent["rho"])
+	var rho_in_dim: int = int(ent_rho["in_dim"])
+	var rho_col_map := PackedInt32Array()
+	rho_col_map.resize((_phi_blocks << 1) << 2)
+	rho_col_map.fill(-1)
+	var second_base: int = _phi_blocks << 2
+	for i in _phi_dim:
+		if i < rho_in_dim:
+			rho_col_map[i] = i
+		var sec_col: int = _phi_dim + i
+		if sec_col < rho_in_dim:
+			rho_col_map[second_base + i] = sec_col
+	_ent_rho = _build_packed_linear_mapped(ent_rho, rho_col_map)
+
+	_proprio_offset = _ent_offset + entities * entity_features
+	_geo_out_blocks = _geo_linear.out_blocks
+	_ent_out_blocks = _ent_rho.out_blocks
+	_proprio_blocks = (proprio + 3) >> 2
+	_core_in_blocks = _geo_out_blocks + _ent_out_blocks + _proprio_blocks
+	_core_in_v4.resize(_core_in_blocks)
 
 	var core: Dictionary = parsed["core"]
 	core_input_size = int(core.get("input_size", 145))
@@ -181,9 +557,71 @@ func load_recurrent(parsed: Dictionary) -> bool:
 	gru_b_ih = PackedFloat32Array(core["bias_ih"])
 	gru_b_hh = PackedFloat32Array(core["bias_hh"])
 
-	for a in parsed["actor"]:
-		actor_layers.append(parse_linear(a))
+	var ih_col_map := PackedInt32Array()
+	ih_col_map.resize(_core_in_blocks << 2)
+	ih_col_map.fill(-1)
+	var geo_dim: int = _geo_linear.out_dim
+	var ent_dim: int = _ent_rho.out_dim
+	for i in geo_dim:
+		if i < core_input_size:
+			ih_col_map[i] = i
+	var ent_v4_off: int = _geo_out_blocks << 2
+	for i in ent_dim:
+		var c: int = geo_dim + i
+		if c < core_input_size:
+			ih_col_map[ent_v4_off + i] = c
+	var prop_v4_off: int = (_geo_out_blocks + _ent_out_blocks) << 2
+	for i in proprio:
+		var c: int = geo_dim + ent_dim + i
+		if c < core_input_size:
+			ih_col_map[prop_v4_off + i] = c
+
+	var hh_col_map: PackedInt32Array = _identity_col_map(hidden_size)
+	_h_blocks = (hidden_size + 3) >> 2
+	_h_v4.resize(_h_blocks)
+	_h_next_v4.resize(_h_blocks)
+	_gru_r_v4.resize(_h_blocks)
+	_gru_z_v4.resize(_h_blocks)
+	_gru_ni_v4.resize(_h_blocks)
+	_gru_nh_v4.resize(_h_blocks)
+
+	var h2: int = hidden_size * 2
+	_gru_w_ih_r = _pack_matrix_mapped(gru_w_ih, hidden_size, core_input_size, 0, ih_col_map)
+	_gru_w_ih_z = _pack_matrix_mapped(gru_w_ih, hidden_size, core_input_size, hidden_size, ih_col_map)
+	_gru_w_ih_n = _pack_matrix_mapped(gru_w_ih, hidden_size, core_input_size, h2, ih_col_map)
+	_gru_w_hh_r = _pack_matrix_mapped(gru_w_hh, hidden_size, hidden_size, 0, hh_col_map)
+	_gru_w_hh_z = _pack_matrix_mapped(gru_w_hh, hidden_size, hidden_size, hidden_size, hh_col_map)
+	_gru_w_hh_n = _pack_matrix_mapped(gru_w_hh, hidden_size, hidden_size, h2, hh_col_map)
+	_gru_b_r = _pack_bias_sum(gru_b_ih, gru_b_hh, hidden_size, 0)
+	_gru_b_z = _pack_bias_sum(gru_b_ih, gru_b_hh, hidden_size, hidden_size)
+	_gru_b_ih_n = _pack_bias(gru_b_ih, hidden_size, h2)
+	_gru_b_hh_n = _pack_bias(gru_b_hh, hidden_size, h2)
+
+	var raw_actor: Array = parsed["actor"]
+	for a_var: Variant in raw_actor:
+		var a_dict: Dictionary = parse_linear(a_var as Dictionary)
+		actor_layers.append(a_dict)
+		_actor_layers.append(_build_packed_linear(a_dict))
+	setup_native(parsed)
 	return true
+
+
+func setup_native(parsed: Dictionary) -> void:
+	native = null
+	if not allow_native or not ClassDB.class_exists(&"EvacPolicyNative"):
+		return
+	var n: Object = ClassDB.instantiate(&"EvacPolicyNative")
+	if n == null:
+		return
+	if not n.setup(parsed):
+		push_warning("Native policy unavailable for %s: %s" % [source, n.get_error()])
+		return
+	if n.get_hidden_size() == hidden_size and n.get_action_size() == action_size and n.get_obs_size() == obs_size:
+		native = n
+
+
+func uses_native() -> bool:
+	return native != null
 
 
 func is_recurrent() -> bool:
@@ -207,16 +645,16 @@ func apply_act(v: float, activation: String) -> float:
 
 
 func run_linear(x: PackedFloat32Array, layer: Dictionary) -> PackedFloat32Array:
-	var out_dim: int = layer["out_dim"]
-	var in_dim: int = layer["in_dim"]
+	var out_dim: int = int(layer["out_dim"])
+	var in_dim: int = int(layer["in_dim"])
 	var w: PackedFloat32Array = layer["weight"]
 	var b: PackedFloat32Array = layer["bias"]
-	var act_name: String = layer["activation"]
+	var act_name: String = str(layer["activation"])
 	var out := PackedFloat32Array()
 	out.resize(out_dim)
 	for o in out_dim:
-		var sum := b[o]
-		var base := o * in_dim
+		var sum: float = b[o]
+		var base: int = o * in_dim
 		for i in in_dim:
 			sum += w[base + i] * x[i]
 		out[o] = apply_act(sum, act_name)
@@ -224,171 +662,516 @@ func run_linear(x: PackedFloat32Array, layer: Dictionary) -> PackedFloat32Array:
 
 
 func run_conv_circular(c_in: PackedFloat32Array, conv: Dictionary, length: int) -> PackedFloat32Array:
-	var out_ch: int = conv["out_ch"]
-	var in_ch: int = conv["in_ch"]
-	var kernel: int = conv["kernel"]
-	var pad: int = kernel / 2
+	var out_ch: int = int(conv["out_ch"])
+	var in_ch: int = int(conv["in_ch"])
+	var kernel: int = int(conv["kernel"])
+	var pad: int = kernel >> 1
 	var w: PackedFloat32Array = conv["weight"]
 	var b: PackedFloat32Array = conv["bias"]
-	var act_name: String = conv["activation"]
+	var act_name: String = str(conv["activation"])
 	var c_out := PackedFloat32Array()
 	c_out.resize(out_ch * length)
 	for o in out_ch:
-		var bias_o := b[o]
-		var out_base := o * length
-		var w_o_base := o * in_ch * kernel
+		var bias_o: float = b[o]
+		var out_base: int = o * length
+		var w_o_base: int = o * in_ch * kernel
 		for k in length:
-			var sum := bias_o
+			var sum: float = bias_o
 			for ic in in_ch:
-				var in_base := ic * length
-				var w_base := w_o_base + ic * kernel
+				var in_base: int = ic * length
+				var w_base: int = w_o_base + ic * kernel
 				for tap in kernel:
-					var idx := k + tap - pad
-					if idx < 0:
-						idx += length
-					elif idx >= length:
-						idx -= length
+					var idx: int = posmod(k + tap - pad, length)
 					sum += w[w_base + tap] * c_in[in_base + idx]
 			c_out[out_base + k] = apply_act(sum, act_name)
 	return c_out
 
 
+func _pack_floats_to_v4(
+	src: PackedFloat32Array,
+	src_offset: int,
+	count: int,
+	dst: Array[Vector4],
+	dst_offset: int = 0
+) -> void:
+	var full: int = count >> 2
+	var rem: int = count & 3
+	for b in full:
+		var s: int = src_offset + (b << 2)
+		dst[dst_offset + b] = Vector4(src[s], src[s + 1], src[s + 2], src[s + 3])
+	if rem > 0:
+		var s: int = src_offset + (full << 2)
+		dst[dst_offset + full] = Vector4(
+			src[s],
+			src[s + 1] if rem > 1 else 0.0,
+			src[s + 2] if rem > 2 else 0.0,
+			0.0
+		)
+
+
+func _run_linear_v4(in_v4: Array[Vector4], layer: PackedLinear) -> Array[Vector4]:
+	var blocks: Array[Projection] = layer.blocks
+	var bias: Array[Vector4] = layer.bias
+	var out_v4: Array[Vector4] = layer.out_v4
+	var out_blocks: int = layer.out_blocks
+	var in_blocks: int = layer.in_blocks
+	var act_code: int = layer.act_code
+	var ob: int = 0
+	var out_blocks_4: int = out_blocks - (out_blocks & 3)
+	while ob < out_blocks_4:
+		var b0: int = ob * in_blocks
+		var b1: int = b0 + in_blocks
+		var b2: int = b1 + in_blocks
+		var b3: int = b2 + in_blocks
+		var a0: Vector4 = bias[ob]
+		var a1: Vector4 = bias[ob + 1]
+		var a2: Vector4 = bias[ob + 2]
+		var a3: Vector4 = bias[ob + 3]
+		for ib in in_blocks:
+			var v: Vector4 = in_v4[ib]
+			a0 += blocks[b0 + ib] * v
+			a1 += blocks[b1 + ib] * v
+			a2 += blocks[b2 + ib] * v
+			a3 += blocks[b3 + ib] * v
+		if act_code == ACT_RELU:
+			out_v4[ob] = a0.max(Vector4.ZERO)
+			out_v4[ob + 1] = a1.max(Vector4.ZERO)
+			out_v4[ob + 2] = a2.max(Vector4.ZERO)
+			out_v4[ob + 3] = a3.max(Vector4.ZERO)
+		elif act_code == ACT_TANH:
+			out_v4[ob] = Vector4(tanh(a0.x), tanh(a0.y), tanh(a0.z), tanh(a0.w))
+			out_v4[ob + 1] = Vector4(tanh(a1.x), tanh(a1.y), tanh(a1.z), tanh(a1.w))
+			out_v4[ob + 2] = Vector4(tanh(a2.x), tanh(a2.y), tanh(a2.z), tanh(a2.w))
+			out_v4[ob + 3] = Vector4(tanh(a3.x), tanh(a3.y), tanh(a3.z), tanh(a3.w))
+		else:
+			out_v4[ob] = a0
+			out_v4[ob + 1] = a1
+			out_v4[ob + 2] = a2
+			out_v4[ob + 3] = a3
+		ob += 4
+	while ob < out_blocks:
+		var b0: int = ob * in_blocks
+		var a0: Vector4 = bias[ob]
+		for ib in in_blocks:
+			a0 += blocks[b0 + ib] * in_v4[ib]
+		if act_code == ACT_RELU:
+			out_v4[ob] = a0.max(Vector4.ZERO)
+		elif act_code == ACT_TANH:
+			out_v4[ob] = Vector4(tanh(a0.x), tanh(a0.y), tanh(a0.z), tanh(a0.w))
+		else:
+			out_v4[ob] = a0
+		ob += 1
+	return out_v4
+
+
+func _run_conv_v4(in_v4: Array[Vector4], conv: PackedConv) -> Array[Vector4]:
+	var blocks: Array[Projection] = conv.blocks
+	var bias: Array[Vector4] = conv.bias
+	var gather_idx: PackedInt32Array = conv.gather_idx
+	var out_v4: Array[Vector4] = conv.out_v4
+	var length: int = conv.length
+	var out_blocks: int = conv.out_blocks
+	var im2col_blocks: int = conv.im2col_blocks
+	var act_code: int = conv.act_code
+	if out_blocks == 4:
+		var bias0: Vector4 = bias[0]
+		var bias1: Vector4 = bias[1]
+		var bias2: Vector4 = bias[2]
+		var bias3: Vector4 = bias[3]
+		var b1: int = im2col_blocks
+		var b2: int = im2col_blocks * 2
+		var b3: int = im2col_blocks * 3
+		for k in length:
+			var g_base: int = k * im2col_blocks
+			var a0: Vector4 = bias0
+			var a1: Vector4 = bias1
+			var a2: Vector4 = bias2
+			var a3: Vector4 = bias3
+			for t in im2col_blocks:
+				var v: Vector4 = in_v4[gather_idx[g_base + t]]
+				a0 += blocks[t] * v
+				a1 += blocks[b1 + t] * v
+				a2 += blocks[b2 + t] * v
+				a3 += blocks[b3 + t] * v
+			var o_base: int = k << 2
+			if act_code == ACT_RELU:
+				out_v4[o_base] = a0.max(Vector4.ZERO)
+				out_v4[o_base + 1] = a1.max(Vector4.ZERO)
+				out_v4[o_base + 2] = a2.max(Vector4.ZERO)
+				out_v4[o_base + 3] = a3.max(Vector4.ZERO)
+			elif act_code == ACT_TANH:
+				out_v4[o_base] = Vector4(tanh(a0.x), tanh(a0.y), tanh(a0.z), tanh(a0.w))
+				out_v4[o_base + 1] = Vector4(tanh(a1.x), tanh(a1.y), tanh(a1.z), tanh(a1.w))
+				out_v4[o_base + 2] = Vector4(tanh(a2.x), tanh(a2.y), tanh(a2.z), tanh(a2.w))
+				out_v4[o_base + 3] = Vector4(tanh(a3.x), tanh(a3.y), tanh(a3.z), tanh(a3.w))
+			else:
+				out_v4[o_base] = a0
+				out_v4[o_base + 1] = a1
+				out_v4[o_base + 2] = a2
+				out_v4[o_base + 3] = a3
+		return out_v4
+	var im2col_v4: Array[Vector4] = conv.im2col_v4
+	var out_blocks_4: int = out_blocks - (out_blocks & 3)
+	for k in length:
+		var g_base: int = k * im2col_blocks
+		for t in im2col_blocks:
+			im2col_v4[t] = in_v4[gather_idx[g_base + t]]
+		var o_base: int = k * out_blocks
+		var ob: int = 0
+		while ob < out_blocks_4:
+			var b0: int = ob * im2col_blocks
+			var b1: int = b0 + im2col_blocks
+			var b2: int = b1 + im2col_blocks
+			var b3: int = b2 + im2col_blocks
+			var a0: Vector4 = bias[ob]
+			var a1: Vector4 = bias[ob + 1]
+			var a2: Vector4 = bias[ob + 2]
+			var a3: Vector4 = bias[ob + 3]
+			for t in im2col_blocks:
+				var v: Vector4 = im2col_v4[t]
+				a0 += blocks[b0 + t] * v
+				a1 += blocks[b1 + t] * v
+				a2 += blocks[b2 + t] * v
+				a3 += blocks[b3 + t] * v
+			if act_code == ACT_RELU:
+				out_v4[o_base + ob] = a0.max(Vector4.ZERO)
+				out_v4[o_base + ob + 1] = a1.max(Vector4.ZERO)
+				out_v4[o_base + ob + 2] = a2.max(Vector4.ZERO)
+				out_v4[o_base + ob + 3] = a3.max(Vector4.ZERO)
+			elif act_code == ACT_TANH:
+				out_v4[o_base + ob] = Vector4(tanh(a0.x), tanh(a0.y), tanh(a0.z), tanh(a0.w))
+				out_v4[o_base + ob + 1] = Vector4(tanh(a1.x), tanh(a1.y), tanh(a1.z), tanh(a1.w))
+				out_v4[o_base + ob + 2] = Vector4(tanh(a2.x), tanh(a2.y), tanh(a2.z), tanh(a2.w))
+				out_v4[o_base + ob + 3] = Vector4(tanh(a3.x), tanh(a3.y), tanh(a3.z), tanh(a3.w))
+			else:
+				out_v4[o_base + ob] = a0
+				out_v4[o_base + ob + 1] = a1
+				out_v4[o_base + ob + 2] = a2
+				out_v4[o_base + ob + 3] = a3
+			ob += 4
+		while ob < out_blocks:
+			var b0: int = ob * im2col_blocks
+			var a0: Vector4 = bias[ob]
+			for t in im2col_blocks:
+				a0 += blocks[b0 + t] * im2col_v4[t]
+			if act_code == ACT_RELU:
+				out_v4[o_base + ob] = a0.max(Vector4.ZERO)
+			elif act_code == ACT_TANH:
+				out_v4[o_base + ob] = Vector4(tanh(a0.x), tanh(a0.y), tanh(a0.z), tanh(a0.w))
+			else:
+				out_v4[o_base + ob] = a0
+			ob += 1
+	return out_v4
+
+
+func _unpack_clamped_action(vec_v4: Array[Vector4], dim: int) -> Array:
+	var action: Array = []
+	action.resize(dim)
+	var full: int = dim >> 2
+	var rem: int = dim & 3
+	for b in full:
+		var v: Vector4 = vec_v4[b]
+		var idx: int = b << 2
+		action[idx] = clampf(v.x, -1.0, 1.0)
+		action[idx + 1] = clampf(v.y, -1.0, 1.0)
+		action[idx + 2] = clampf(v.z, -1.0, 1.0)
+		action[idx + 3] = clampf(v.w, -1.0, 1.0)
+	if rem > 0:
+		var v: Vector4 = vec_v4[full]
+		var idx: int = full << 2
+		action[idx] = clampf(v.x, -1.0, 1.0)
+		if rem > 1:
+			action[idx + 1] = clampf(v.y, -1.0, 1.0)
+		if rem > 2:
+			action[idx + 2] = clampf(v.z, -1.0, 1.0)
+	return action
+
+
 func step_legacy(obs: Array) -> Dictionary:
-	var x := PackedFloat32Array(obs)
-	for layer in layers:
-		var b: PackedFloat32Array = layer["bias"]
-		var act_name: String = layer["activation"]
-		var weights: Array = layer["weight"]
-		var out := PackedFloat32Array()
-		out.resize(b.size())
-		for i in b.size():
-			var row: PackedFloat32Array = weights[i]
-			var sum := b[i]
-			for j in row.size():
-				sum += row[j] * x[j]
-			out[i] = apply_act(sum, act_name)
-		x = out
-	var result := []
-	for v in x:
-		result.append(clampf(v, -1.0, 1.0))
-	return {"action": result, "state": PackedFloat32Array()}
+	if _legacy_layers.is_empty():
+		var empty_res: Array = []
+		empty_res.resize(obs.size())
+		for i in obs.size():
+			empty_res[i] = clampf(float(obs[i]), -1.0, 1.0)
+		return {"action": empty_res, "state": PackedFloat32Array()}
+	var in_dim: int = _legacy_layers[0].in_dim
+	var in_v4: Array[Vector4] = _legacy_in_v4
+	var full: int = in_dim >> 2
+	var rem: int = in_dim & 3
+	for b in full:
+		var s: int = b << 2
+		in_v4[b] = Vector4(float(obs[s]), float(obs[s + 1]), float(obs[s + 2]), float(obs[s + 3]))
+	if rem > 0:
+		var s: int = full << 2
+		in_v4[full] = Vector4(
+			float(obs[s]),
+			float(obs[s + 1]) if rem > 1 else 0.0,
+			float(obs[s + 2]) if rem > 2 else 0.0,
+			0.0
+		)
+	var cur: Array[Vector4] = in_v4
+	var out_dim: int = in_dim
+	for layer: PackedLinear in _legacy_layers:
+		cur = _run_linear_v4(cur, layer)
+		out_dim = layer.out_dim
+	return {"action": _unpack_clamped_action(cur, out_dim), "state": PackedFloat32Array()}
 
 
 func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 	if not recurrent:
 		return step_legacy(obs)
+	if native != null:
+		var native_res: Dictionary = step_native(obs, state)
+		if not native_res.is_empty():
+			return native_res
 
-	var x := PackedFloat32Array()
-	x.resize(obs_size)
+	var x: PackedFloat32Array = _obs_buf
+	var mean: PackedFloat32Array = obs_mean
+	var std: PackedFloat32Array = _obs_safe_std
+	var clip: float = obs_clip
+	var neg_clip: float = -clip
 	for i in obs_size:
-		var s := obs_std[i]
-		var val := (float(obs[i]) - obs_mean[i]) / (s if s != 0.0 else 1.0)
-		x[i] = clampf(val, -obs_clip, obs_clip)
+		x[i] = clampf((float(obs[i]) - mean[i]) / std[i], neg_clip, clip)
 
-	var conv_buf := PackedFloat32Array()
-	conv_buf.resize(ray_channels * rays)
-	for c in ray_channels:
-		var c_base := c * rays
-		for k in rays:
-			conv_buf[c_base + k] = x[k * ray_channels + c]
-	for conv in geo_convs:
-		conv_buf = run_conv_circular(conv_buf, conv, rays)
-	var geo_feat := run_linear(conv_buf, geo_linear)
+	var conv_v4: Array[Vector4] = _conv_in_v4
+	var ray_ch: int = ray_channels
+	var ray_cb: int = _ray_ch_blocks
+	var full_cb: int = ray_ch >> 2
+	var rem_c: int = ray_ch & 3
+	for k in rays:
+		var src: int = k * ray_ch
+		var dst: int = k * ray_cb
+		for cb in full_cb:
+			var s: int = src + (cb << 2)
+			conv_v4[dst + cb] = Vector4(x[s], x[s + 1], x[s + 2], x[s + 3])
+		if rem_c > 0:
+			var s: int = src + (full_cb << 2)
+			conv_v4[dst + full_cb] = Vector4(
+				x[s],
+				x[s + 1] if rem_c > 1 else 0.0,
+				x[s + 2] if rem_c > 2 else 0.0,
+				0.0
+			)
+	for conv: PackedConv in _geo_convs:
+		conv_v4 = _run_conv_v4(conv_v4, conv)
+	var geo_feat_v4: Array[Vector4] = _run_linear_v4(conv_v4, _geo_linear)
 
-	var ent_offset := rays * ray_channels
-	var phi_dim: int = ent_phi[-1]["out_dim"]
-	var sum_pool := PackedFloat32Array()
-	sum_pool.resize(phi_dim)
-	sum_pool.fill(0.0)
-	var max_pool := PackedFloat32Array()
-	max_pool.resize(phi_dim)
-	max_pool.fill(-INF)
-	var valid_count := 0
-	var tok := PackedFloat32Array()
-	tok.resize(entity_features)
+	var ent_offset: int = _ent_offset
+	var ent_feat_cnt: int = entity_features
+	var ent_tok_v4: Array[Vector4] = _ent_tok_v4
+	var phi_blocks: int = _phi_blocks
+	var sum_pool: Array[Vector4] = _sum_pool_v4
+	var max_pool: Array[Vector4] = _max_pool_v4
+	var valid_count: int = 0
 	for j in entities:
-		var base := ent_offset + j * entity_features
+		var base: int = ent_offset + j * ent_feat_cnt
 		if float(obs[base]) <= 0.5:
 			continue
-		for f in entity_features:
-			tok[f] = x[base + f]
-		var h_tok := tok
-		for layer in ent_phi:
-			h_tok = run_linear(h_tok, layer)
+		_pack_floats_to_v4(x, base, ent_feat_cnt, ent_tok_v4, 0)
+		var h_tok: Array[Vector4] = ent_tok_v4
+		for phi_layer: PackedLinear in _ent_phi:
+			h_tok = _run_linear_v4(h_tok, phi_layer)
 		if valid_count == 0:
-			for i in phi_dim:
-				sum_pool[i] = h_tok[i]
-				max_pool[i] = h_tok[i]
+			for i in phi_blocks:
+				var v: Vector4 = h_tok[i]
+				sum_pool[i] = v
+				max_pool[i] = v
 		else:
-			for i in phi_dim:
-				sum_pool[i] += h_tok[i]
-				if h_tok[i] > max_pool[i]:
-					max_pool[i] = h_tok[i]
+			for i in phi_blocks:
+				var v: Vector4 = h_tok[i]
+				sum_pool[i] = sum_pool[i] + v
+				max_pool[i] = max_pool[i].max(v)
 		valid_count += 1
 
-	var pooled := PackedFloat32Array()
-	pooled.resize(phi_dim * 2)
+	var pooled_v4: Array[Vector4] = _pooled_v4
 	if valid_count == 0:
-		pooled.fill(0.0)
+		var total_pooled: int = phi_blocks << 1
+		for i in total_pooled:
+			pooled_v4[i] = Vector4.ZERO
 	else:
-		var inv := 1.0 / float(valid_count)
-		for i in phi_dim:
-			pooled[i] = sum_pool[i] * inv
-			pooled[phi_dim + i] = max_pool[i]
-	var ent_feat := run_linear(pooled, ent_rho)
+		var inv: float = 1.0 / float(valid_count)
+		for i in phi_blocks:
+			pooled_v4[i] = sum_pool[i] * inv
+			pooled_v4[phi_blocks + i] = max_pool[i]
+	var ent_feat_v4: Array[Vector4] = _run_linear_v4(pooled_v4, _ent_rho)
 
-	var proprio_offset := ent_offset + entities * entity_features
-	var core_in := PackedFloat32Array()
-	core_in.resize(core_input_size)
-	var cursor := 0
-	for i in geo_feat.size():
-		core_in[cursor] = geo_feat[i]
-		cursor += 1
-	for i in ent_feat.size():
-		core_in[cursor] = ent_feat[i]
-		cursor += 1
-	for i in proprio:
-		core_in[cursor] = x[proprio_offset + i]
-		cursor += 1
+	var core_in_v4: Array[Vector4] = _core_in_v4
+	var geo_ob: int = _geo_out_blocks
+	for i in geo_ob:
+		core_in_v4[i] = geo_feat_v4[i]
+	var ent_ob: int = _ent_out_blocks
+	for i in ent_ob:
+		core_in_v4[geo_ob + i] = ent_feat_v4[i]
+	_pack_floats_to_v4(x, _proprio_offset, proprio, core_in_v4, geo_ob + ent_ob)
 
-	var h := state
-	if h.size() != hidden_size:
-		h = initial_state()
+	var h_blocks: int = _h_blocks
+	var h_v4: Array[Vector4] = _h_v4
+	if state.size() == hidden_size:
+		_pack_floats_to_v4(state, 0, hidden_size, h_v4, 0)
+	else:
+		for hb_zero in h_blocks:
+			h_v4[hb_zero] = Vector4.ZERO
 
-	var gates := hidden_size * 3
-	var gi := PackedFloat32Array()
-	gi.resize(gates)
-	var gh := PackedFloat32Array()
-	gh.resize(gates)
-	for g in gates:
-		var sum_i := gru_b_ih[g]
-		var ih_base := g * core_input_size
-		for i in core_input_size:
-			sum_i += gru_w_ih[ih_base + i] * core_in[i]
-		gi[g] = sum_i
-		var sum_h := gru_b_hh[g]
-		var hh_base := g * hidden_size
-		for i in hidden_size:
-			sum_h += gru_w_hh[hh_base + i] * h[i]
-		gh[g] = sum_h
+	var core_in_blocks: int = _core_in_blocks
+	var w_ih_r: Array[Projection] = _gru_w_ih_r
+	var w_ih_z: Array[Projection] = _gru_w_ih_z
+	var w_ih_n: Array[Projection] = _gru_w_ih_n
+	var w_hh_r: Array[Projection] = _gru_w_hh_r
+	var w_hh_z: Array[Projection] = _gru_w_hh_z
+	var w_hh_n: Array[Projection] = _gru_w_hh_n
+	var b_r: Array[Vector4] = _gru_b_r
+	var b_z: Array[Vector4] = _gru_b_z
+	var b_ih_n: Array[Vector4] = _gru_b_ih_n
+	var b_hh_n: Array[Vector4] = _gru_b_hh_n
+	var gru_r: Array[Vector4] = _gru_r_v4
+	var gru_z: Array[Vector4] = _gru_z_v4
+	var gru_ni: Array[Vector4] = _gru_ni_v4
+	var gru_nh: Array[Vector4] = _gru_nh_v4
+
+	var b: int = 0
+	var h_blocks_2: int = h_blocks - (h_blocks & 1)
+	while b < h_blocks_2:
+		var ih0: int = b * core_in_blocks
+		var ih1: int = ih0 + core_in_blocks
+		var r0: Vector4 = b_r[b]
+		var z0: Vector4 = b_z[b]
+		var ni0: Vector4 = b_ih_n[b]
+		var r1: Vector4 = b_r[b + 1]
+		var z1: Vector4 = b_z[b + 1]
+		var ni1: Vector4 = b_ih_n[b + 1]
+		for ib in core_in_blocks:
+			var v: Vector4 = core_in_v4[ib]
+			var k0: int = ih0 + ib
+			var k1: int = ih1 + ib
+			r0 += w_ih_r[k0] * v
+			z0 += w_ih_z[k0] * v
+			ni0 += w_ih_n[k0] * v
+			r1 += w_ih_r[k1] * v
+			z1 += w_ih_z[k1] * v
+			ni1 += w_ih_n[k1] * v
+		var hh0: int = b * h_blocks
+		var hh1: int = hh0 + h_blocks
+		var nh0: Vector4 = b_hh_n[b]
+		var nh1: Vector4 = b_hh_n[b + 1]
+		for hb in h_blocks:
+			var hv: Vector4 = h_v4[hb]
+			var k0: int = hh0 + hb
+			var k1: int = hh1 + hb
+			r0 += w_hh_r[k0] * hv
+			z0 += w_hh_z[k0] * hv
+			nh0 += w_hh_n[k0] * hv
+			r1 += w_hh_r[k1] * hv
+			z1 += w_hh_z[k1] * hv
+			nh1 += w_hh_n[k1] * hv
+		gru_r[b] = r0
+		gru_z[b] = z0
+		gru_ni[b] = ni0
+		gru_nh[b] = nh0
+		gru_r[b + 1] = r1
+		gru_z[b + 1] = z1
+		gru_ni[b + 1] = ni1
+		gru_nh[b + 1] = nh1
+		b += 2
+	if b < h_blocks:
+		var ih0: int = b * core_in_blocks
+		var r0: Vector4 = b_r[b]
+		var z0: Vector4 = b_z[b]
+		var ni0: Vector4 = b_ih_n[b]
+		for ib in core_in_blocks:
+			var v: Vector4 = core_in_v4[ib]
+			var k0: int = ih0 + ib
+			r0 += w_ih_r[k0] * v
+			z0 += w_ih_z[k0] * v
+			ni0 += w_ih_n[k0] * v
+		var hh0: int = b * h_blocks
+		var nh0: Vector4 = b_hh_n[b]
+		for hb in h_blocks:
+			var hv: Vector4 = h_v4[hb]
+			var k0: int = hh0 + hb
+			r0 += w_hh_r[k0] * hv
+			z0 += w_hh_z[k0] * hv
+			nh0 += w_hh_n[k0] * hv
+		gru_r[b] = r0
+		gru_z[b] = z0
+		gru_ni[b] = ni0
+		gru_nh[b] = nh0
 
 	var h_next := PackedFloat32Array()
 	h_next.resize(hidden_size)
-	var h2 := hidden_size * 2
-	for i in hidden_size:
-		var r := 1.0 / (1.0 + exp(-(gi[i] + gh[i])))
-		var z := 1.0 / (1.0 + exp(-(gi[hidden_size + i] + gh[hidden_size + i])))
-		var n := tanh(gi[h2 + i] + r * gh[h2 + i])
-		h_next[i] = (1.0 - z) * n + z * h[i]
+	var h_next_v4: Array[Vector4] = _h_next_v4
+	var full_h: int = hidden_size >> 2
+	for i_b in full_h:
+		var ar: Vector4 = gru_r[i_b]
+		var az: Vector4 = gru_z[i_b]
+		var ani: Vector4 = gru_ni[i_b]
+		var anh: Vector4 = gru_nh[i_b]
+		var hv: Vector4 = h_v4[i_b]
+		var gr0: float = 1.0 / (1.0 + exp(-ar.x))
+		var gr1: float = 1.0 / (1.0 + exp(-ar.y))
+		var gr2: float = 1.0 / (1.0 + exp(-ar.z))
+		var gr3: float = 1.0 / (1.0 + exp(-ar.w))
+		var gz0: float = 1.0 / (1.0 + exp(-az.x))
+		var gz1: float = 1.0 / (1.0 + exp(-az.y))
+		var gz2: float = 1.0 / (1.0 + exp(-az.z))
+		var gz3: float = 1.0 / (1.0 + exp(-az.w))
+		var gn0: float = tanh(ani.x + gr0 * anh.x)
+		var gn1: float = tanh(ani.y + gr1 * anh.y)
+		var gn2: float = tanh(ani.z + gr2 * anh.z)
+		var gn3: float = tanh(ani.w + gr3 * anh.w)
+		var hn0: float = (1.0 - gz0) * gn0 + gz0 * hv.x
+		var hn1: float = (1.0 - gz1) * gn1 + gz1 * hv.y
+		var hn2: float = (1.0 - gz2) * gn2 + gz2 * hv.z
+		var hn3: float = (1.0 - gz3) * gn3 + gz3 * hv.w
+		var base_i: int = i_b << 2
+		h_next[base_i] = hn0
+		h_next[base_i + 1] = hn1
+		h_next[base_i + 2] = hn2
+		h_next[base_i + 3] = hn3
+		h_next_v4[i_b] = Vector4(hn0, hn1, hn2, hn3)
+	if full_h < h_blocks:
+		var ar: Vector4 = gru_r[full_h]
+		var az: Vector4 = gru_z[full_h]
+		var ani: Vector4 = gru_ni[full_h]
+		var anh: Vector4 = gru_nh[full_h]
+		var hv: Vector4 = h_v4[full_h]
+		var rem_h: int = hidden_size & 3
+		var base_i: int = full_h << 2
+		var gr0: float = 1.0 / (1.0 + exp(-ar.x))
+		var gz0: float = 1.0 / (1.0 + exp(-az.x))
+		var hn0: float = (1.0 - gz0) * tanh(ani.x + gr0 * anh.x) + gz0 * hv.x
+		h_next[base_i] = hn0
+		var hn1: float = 0.0
+		var hn2: float = 0.0
+		if rem_h > 1:
+			var gr1: float = 1.0 / (1.0 + exp(-ar.y))
+			var gz1: float = 1.0 / (1.0 + exp(-az.y))
+			hn1 = (1.0 - gz1) * tanh(ani.y + gr1 * anh.y) + gz1 * hv.y
+			h_next[base_i + 1] = hn1
+		if rem_h > 2:
+			var gr2: float = 1.0 / (1.0 + exp(-ar.z))
+			var gz2: float = 1.0 / (1.0 + exp(-az.z))
+			hn2 = (1.0 - gz2) * tanh(ani.z + gr2 * anh.z) + gz2 * hv.z
+			h_next[base_i + 2] = hn2
+		h_next_v4[full_h] = Vector4(hn0, hn1, hn2, 0.0)
 
-	var act_vec := h_next
-	for layer in actor_layers:
-		act_vec = run_linear(act_vec, layer)
+	var act_v4: Array[Vector4] = h_next_v4
+	var act_dim: int = hidden_size
+	for a_layer: PackedLinear in _actor_layers:
+		act_v4 = _run_linear_v4(act_v4, a_layer)
+		act_dim = a_layer.out_dim
 
-	var action := []
-	for i in act_vec.size():
-		action.append(clampf(act_vec[i], -1.0, 1.0))
-	return {"action": action, "state": h_next}
+	return {"action": _unpack_clamped_action(act_v4, act_dim), "state": h_next}
+
+
+func step_native(obs: Array, state: PackedFloat32Array) -> Dictionary:
+	var out: PackedFloat32Array = native.step(PackedFloat64Array(obs), state)
+	if out.size() < action_size + hidden_size:
+		return {}
+	var action: Array = []
+	action.resize(action_size)
+	for i: int in action_size:
+		action[i] = float(out[i])
+	return {"action": action, "state": out.slice(action_size)}
 
 
 func act(obs: Array) -> Array:
