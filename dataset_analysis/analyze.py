@@ -13,6 +13,7 @@ SNAP = 0.02
 OUTDOOR = {"BALCONY", "TERRACE", "PATIO", "GARDEN", "OUTDOOR_VOID", "LIGHTWELL"}   
 OPENINGS = {"DOOR", "ENTRANCE_DOOR", "WINDOW"}
 FEATURES = {"STAIRS", "RAMP", "ELEVATOR"}   
+STAIR_FEATURES = {"STAIRS", "RAMP"}
 
 
 
@@ -116,6 +117,12 @@ def build_apartment(apt_id, rows, openings, stairs_by_floor, floor_below):
     own = openings[openings.apartment_id == apt_id]
     floors, ceilings = floors_and_ceilings(rows, stairs_by_floor, floor_below)
 
+    def labelled(df):
+        out = []
+        for g, el, h, sub in zip(df.g, df.elevation, df.height, df.entity_subtype):
+            out += [e + [str(sub)] for e in entries(g, el, h)]
+        return out
+
     def plain(df, col="g"):
         return [e for g, el, h in zip(df[col], df.elevation, df.height) for e in entries(g, el, h)]
 
@@ -125,7 +132,10 @@ def build_apartment(apt_id, rows, openings, stairs_by_floor, floor_below):
         "railings": plain(rows[rows.entity_subtype == "RAILING"]),
         "doors": plain(own[own.entity_subtype != "WINDOW"], "panel"),
         "windows": plain(own[own.entity_subtype == "WINDOW"], "panel"),
-        "stairs_elevators": plain(rows[rows.entity_subtype.isin(FEATURES)]),
+        "stairs_elevators": plain(rows[rows.entity_subtype.isin(STAIR_FEATURES)]),
+        "elevators": plain(rows[(rows.entity_type == "feature") & (rows.entity_subtype == "ELEVATOR")]),
+        "entrance_doors": plain(own[own.entity_subtype == "ENTRANCE_DOOR"], "panel"),
+        "rooms": labelled(rows[rows.entity_type == "area"]),
         "floors": floors,
         "ceilings": ceilings,
     }
@@ -152,7 +162,30 @@ def make_building(building_id, apartments, data):
 
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    out = sys.argv[1] if len(sys.argv) > 1 else None
+    args = sys.argv[1:]
+    if args and args[0] == "--ids":
+        out_dir = args[1]
+        cols = ["apartment_id", "building_id", "floor_id", "entity_type", "entity_subtype",
+                "geometry", "elevation", "height"]
+        known = set(pd.read_parquet("../Swiss_Buildings_Data/data.parquet", columns=["building_id"]).building_id.unique().tolist())
+        for arg in args[2:]:
+            building_id = int(arg)
+            if building_id not in known:
+                print(f"building {building_id}: not in data.parquet, skipped")
+                continue
+            data = pd.read_parquet("../Swiss_Buildings_Data/data.parquet", columns=cols,
+                                   filters=[("building_id", "==", building_id)]).reset_index(drop=True)
+            data = data[data.entity_type.isin(["area", "separator", "opening"]) | data.entity_subtype.isin(FEATURES)].reset_index(drop=True)
+            data = data.fillna({"elevation": 0, "height": 0, "apartment_id": "public"})
+            apartments = [{"id": apt_id, "idx": idx} for apt_id, idx in data.groupby("apartment_id").indices.items()]
+            b = make_building(building_id, apartments, data)
+            out = os.path.join(out_dir, f"{building_id}.json")
+            with open(out + ".tmp", "w") as f:
+                json.dump(b, f)
+            os.replace(out + ".tmp", out)
+            print(f"building {building_id}: {len(b['apartments'])} apartments written to {out}")
+        sys.exit(0)
+    out = args[0] if args else None
     path = "../Swiss_Buildings_Data/data.parquet"
     if not os.path.exists(path):
         pd.read_csv("../Swiss_Buildings_Data/geometries.csv.zip").to_parquet(path)

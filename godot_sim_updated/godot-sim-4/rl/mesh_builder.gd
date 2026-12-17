@@ -13,6 +13,10 @@ const SAME_AREA = 0.1
 const HEAD_ROOM = 2.15
 const STAIR_PAD = 0.12
 const MIN_RISE = 0.05
+const STEP_TARGET_RISE = 0.18
+const MIN_STEPS = 4
+const MAX_STEPS = 32
+const STAIR_COLOR = Color(0.78, 0.75, 0.70)
 
 
 static func build(loader, parent: Node3D, transparent_doors := false, nav = null) -> Dictionary:
@@ -31,9 +35,10 @@ static func build(loader, parent: Node3D, transparent_doors := false, nav = null
 	var columns = collect_columns(loader)
 	var ramps = collect_ramps(loader, nav)
 	var bottoms = slab_bottoms(loader)
+	var stair_data = collect_stair_flights(loader, nav)
 	for kind in BuildingLoader.COLORS:
 		var mat = StandardMaterial3D.new()
-		mat.albedo_color = BuildingLoader.COLORS[kind]
+		mat.albedo_color = STAIR_COLOR if kind == "stairs" else BuildingLoader.COLORS[kind]
 		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 		if kind == "doors" and transparent_doors:
 			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -43,6 +48,8 @@ static func build(loader, parent: Node3D, transparent_doors := false, nav = null
 			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		var tools = {}
 		for piece in loader.pieces(kind):
+			if kind == "stairs_elevators" and overlaps_stair_flight(piece, stair_data.flights):
+				continue
 			var i = loader.piece_level(kind, piece)
 			if not tools.has(i):
 				var st = SurfaceTool.new()
@@ -55,6 +62,15 @@ static func build(loader, parent: Node3D, transparent_doors := false, nav = null
 				add_piece(tools[i], piece, slab_openings(piece, columns, ramps), thickness)
 			else:
 				add_piece(tools[i], piece)
+		if kind == "stairs":
+			var max_lvl = max(loader.levels.size() - 1, 0)
+			for s in stair_data.synth:
+				var lvl = clampi(loader.level_of((s.z0 + s.z1) * 0.5), 0, max_lvl)
+				if not tools.has(lvl):
+					var st = SurfaceTool.new()
+					st.begin(Mesh.PRIMITIVE_TRIANGLES)
+					tools[lvl] = st
+				add_stair_flight(tools[lvl], s.mid_low, s.u, s.across, s.run, s.width, s.z0, s.z1)
 		for i in tools:
 			var mesh = tools[i].commit()
 			if mesh.get_surface_count() == 0:
@@ -152,6 +168,11 @@ static func add_cap(st: SurfaceTool, poly: PackedVector2Array, tris: PackedInt32
 		st.add_vertex(Vector3(poly[t].x, y, poly[t].y))
 
 
+static func add_quad(st: SurfaceTool, a0: Vector3, b0: Vector3, b1: Vector3, a1: Vector3) -> void:
+	for v in [a0, b0, b1, a0, b1, a1]:
+		st.add_vertex(v)
+
+
 static func add_walls(st: SurfaceTool, poly: PackedVector2Array, y0: float, y1: float) -> void:
 	var n = poly.size()
 	for i in n:
@@ -161,12 +182,17 @@ static func add_walls(st: SurfaceTool, poly: PackedVector2Array, y0: float, y1: 
 			continue
 		var edge = b - a
 		st.set_normal(Vector3(edge.y, 0.0, -edge.x).normalized())
-		var a0 = Vector3(a.x, y0, a.y)
-		var b0 = Vector3(b.x, y0, b.y)
-		var a1 = Vector3(a.x, y1, a.y)
-		var b1 = Vector3(b.x, y1, b.y)
-		for v in [a0, b0, b1, a0, b1, a1]:
-			st.add_vertex(v)
+		add_quad(st, Vector3(a.x, y0, a.y), Vector3(b.x, y0, b.y), Vector3(b.x, y1, b.y), Vector3(a.x, y1, a.y))
+
+
+static func stair_footprint(origin: Vector2, u: Vector2, across: Vector2, length: float, width: float) -> PackedVector2Array:
+	var half = width * 0.5
+	return PackedVector2Array([
+		origin - across * half,
+		origin + u * length - across * half,
+		origin + u * length + across * half,
+		origin + across * half,
+	])
 
 
 static func add_stair(st: SurfaceTool, f) -> void:
@@ -174,62 +200,175 @@ static func add_stair(st: SurfaceTool, f) -> void:
 	var l1 := Vector2(f["low"][1][0], f["low"][1][1])
 	var h0 := Vector2(f["high"][0][0], f["high"][0][1])
 	var h1 := Vector2(f["high"][1][0], f["high"][1][1])
-	var z0: float = f["z0"]
-	var z1: float = f["z1"]
-	var run := (h0 + h1) / 2 - (l0 + l1) / 2
+	var mid_low := (l0 + l1) * 0.5
+	var mid_high := (h0 + h1) * 0.5
+	var run := mid_high - mid_low
 	var length := run.length()
 	if length <= 0.0001:
 		return
+	var width := l0.distance_to(l1)
+	if width <= 0.0001:
+		return
 	var u := run / length
 	var across := Vector2(u.y, -u.x)
-	var start := l0 if (l1 - l0).dot(across) > 0 else l1
-	var depth := l0.distance_to(l1)
-	var side := Vector2(-u.y, u.x)
-	var rect = PackedVector2Array([start, start + u * length, start + u * length - side * depth, start - side * depth])
-	var shapes = [rect]
-	if f.get("clip", false):
-		var outline = plan(f["outline"])
-		shapes = Geometry2D.intersect_polygons(rect, outline) if outline.size() >= 3 else []
-	var thick = BuildingLoader.STAIR_THICKNESS
-	var rise = z1 - z0
-	var slope_normal = Vector3(-u.x * rise, length, -u.y * rise).normalized()
-	for poly in shapes:
-		if poly.size() < 3:
-			continue
-		var tris = triangulate(poly)
-		var tops = PackedFloat32Array()
-		for p in poly:
-			tops.append(z0 + rise * (p - start).dot(u) / length)
-		st.set_normal(slope_normal)
-		for t in tris:
-			st.add_vertex(Vector3(poly[t].x, tops[t], poly[t].y))
-		st.set_normal(-slope_normal)
-		for t in tris:
-			st.add_vertex(Vector3(poly[t].x, tops[t] - thick, poly[t].y))
-		var n = poly.size()
-		for i in n:
-			var j = (i + 1) % n
-			var a = poly[i]
-			var b = poly[j]
-			if a.is_equal_approx(b):
+	var clip_poly := plan(f["outline"]) if f.get("clip", false) else PackedVector2Array()
+	add_stair_flight(st, mid_low, u, across, length, width, float(f["z0"]), float(f["z1"]), clip_poly)
+
+
+static func add_stair_flight(st: SurfaceTool, origin: Vector2, u: Vector2, across: Vector2, length: float, width: float, z0: float, z1: float, clip_poly := PackedVector2Array()) -> void:
+	if length <= 0.0001 or width <= 0.0001:
+		return
+	if z1 < z0:
+		origin = origin + u * length
+		u = -u
+		across = -across
+		var tmp = z0
+		z0 = z1
+		z1 = tmp
+	var rise := z1 - z0
+	var half := width * 0.5
+	var thick := BuildingLoader.STAIR_THICKNESS
+	var steps := clampi(int(round(rise / STEP_TARGET_RISE)), MIN_STEPS, MAX_STEPS) if rise >= MIN_RISE else 1
+	var dx := length / float(steps)
+	var dy := rise / float(steps)
+	var slope_normal := Vector3(-u.x * rise, length, -u.y * rise).normalized()
+	var riser_normal := Vector3(-u.x, 0.0, -u.y).normalized()
+	for k in steps:
+		var x0 := float(k) * dx
+		var x1 := float(k + 1) * dx
+		var y_prev := z0 + float(k) * dy
+		var y_top := z0 + float(k + 1) * dy
+		var step_rect := PackedVector2Array([
+			origin + u * x0 - across * half,
+			origin + u * x1 - across * half,
+			origin + u * x1 + across * half,
+			origin + u * x0 + across * half,
+		])
+		var shapes = Geometry2D.intersect_polygons(step_rect, clip_poly) if clip_poly.size() >= 3 else [step_rect]
+		for poly in shapes:
+			if poly.size() < 3:
 				continue
-			var edge = b - a
-			st.set_normal(Vector3(edge.y, 0.0, -edge.x).normalized())
-			var a0 = Vector3(a.x, tops[i] - thick, a.y)
-			var b0 = Vector3(b.x, tops[j] - thick, b.y)
-			var a1 = Vector3(a.x, tops[i], a.y)
-			var b1 = Vector3(b.x, tops[j], b.y)
-			for v in [a0, b0, b1, a0, b1, a1]:
-				st.add_vertex(v)
+			var tris = triangulate(poly)
+			if tris.is_empty():
+				continue
+			add_cap(st, poly, tris, y_top, Vector3.UP)
+			var bots = PackedFloat32Array()
+			for p in poly:
+				var along = clamp((p - origin).dot(u) / length, 0.0, 1.0)
+				bots.append(z0 + rise * along - thick)
+			st.set_normal(-slope_normal)
+			for t in tris:
+				st.add_vertex(Vector3(poly[t].x, bots[t], poly[t].y))
+			var area_sign := 1.0 if signed_poly_area(poly) >= 0.0 else -1.0
+			var n = poly.size()
+			for i in n:
+				var j = (i + 1) % n
+				var a = poly[i]
+				var b = poly[j]
+				if a.is_equal_approx(b):
+					continue
+				var ax = (a - origin).dot(u)
+				var bx = (b - origin).dot(u)
+				if k < steps - 1 and abs(ax - x1) < 0.002 and abs(bx - x1) < 0.002:
+					continue
+				if k > 0 and abs(ax - x0) < 0.002 and abs(bx - x0) < 0.002:
+					st.set_normal(riser_normal)
+					add_quad(st, Vector3(a.x, y_prev, a.y), Vector3(b.x, y_prev, b.y), Vector3(b.x, y_top, b.y), Vector3(a.x, y_top, a.y))
+					continue
+				var edge = b - a
+				var normal = Vector3(edge.y * area_sign, 0.0, -edge.x * area_sign).normalized()
+				st.set_normal(normal)
+				add_quad(st, Vector3(a.x, bots[i], a.y), Vector3(b.x, bots[j], b.y), Vector3(b.x, y_top, b.y), Vector3(a.x, y_top, a.y))
 
 
-static func poly_area(poly: PackedVector2Array) -> float:
+static func collect_stair_flights(loader, nav) -> Dictionary:
+	var flights = []
+	var explicit = []
+	for f in loader.pieces("stairs"):
+		var l0 := Vector2(f["low"][0][0], f["low"][0][1])
+		var l1 := Vector2(f["low"][1][0], f["low"][1][1])
+		var h0 := Vector2(f["high"][0][0], f["high"][0][1])
+		var h1 := Vector2(f["high"][1][0], f["high"][1][1])
+		var mid_low := (l0 + l1) * 0.5
+		var run := (h0 + h1) * 0.5 - mid_low
+		var length := run.length()
+		var width := l0.distance_to(l1)
+		if length <= 0.0001 or width <= 0.0001:
+			continue
+		var u := run / length
+		var across := Vector2(u.y, -u.x)
+		var rect = stair_footprint(mid_low, u, across, length, width)
+		var polys = [rect]
+		if f.get("clip", false):
+			var outline = plan(f["outline"])
+			if outline.size() >= 3:
+				polys = Geometry2D.intersect_polygons(rect, outline)
+		var z0 := float(f["z0"])
+		var z1 := float(f["z1"])
+		for poly in polys:
+			if poly.size() < 3:
+				continue
+			var entry = {"poly": poly, "rect": NavBounds.of(poly).grow(0.05), "z0": min(z0, z1), "z1": max(z0, z1)}
+			flights.append(entry)
+			explicit.append(entry)
+	var synth = []
+	if nav != null:
+		for s in nav.stairs:
+			if s.kind == "plan":
+				continue
+			var poly: PackedVector2Array = s.box()
+			if poly.size() < 3:
+				continue
+			var s_rect = NavBounds.of(poly).grow(0.05)
+			var sz0 = min(float(s.z0), float(s.z1))
+			var sz1 = max(float(s.z0), float(s.z1))
+			var covered = false
+			for e in explicit:
+				if e.z1 <= sz0 + 0.2 or e.z0 >= sz1 - 0.2 or not e.rect.intersects(s_rect):
+					continue
+				for inter in Geometry2D.intersect_polygons(poly, e.poly):
+					if inter.size() >= 3 and poly_area(inter) > 0.1:
+						covered = true
+						break
+				if covered:
+					break
+			if covered:
+				continue
+			synth.append(s)
+			flights.append({"poly": poly, "rect": s_rect, "z0": sz0, "z1": sz1})
+	return {"flights": flights, "synth": synth}
+
+
+static func overlaps_stair_flight(piece, flights: Array) -> bool:
+	if flights.is_empty():
+		return false
+	var poly = plan(piece[0])
+	if poly.size() < 3:
+		return false
+	var y0: float = piece[1]
+	var y1: float = y0 + float(piece[2])
+	var area = NavBounds.of(poly).grow(0.05)
+	for f in flights:
+		if f.z1 <= y0 - 0.5 or f.z0 >= y1 + 0.5:
+			continue
+		if not f.rect.intersects(area):
+			continue
+		if not Geometry2D.intersect_polygons(poly, f.poly).is_empty():
+			return true
+	return false
+
+
+static func signed_poly_area(poly: PackedVector2Array) -> float:
 	var total = 0.0
 	for i in poly.size():
 		var a = poly[i]
 		var b = poly[(i + 1) % poly.size()]
 		total += a.x * b.y - b.x * a.y
-	return abs(total) * 0.5
+	return total * 0.5
+
+
+static func poly_area(poly: PackedVector2Array) -> float:
+	return abs(signed_poly_area(poly))
 
 
 static func poly_center(poly: PackedVector2Array) -> Vector2:

@@ -6,6 +6,9 @@ const BODY_HIGH = 1.7
 const STAIR_REACH_BELOW = 0.05
 const WALL_KINDS = ["walls", "railings", "windows", "elevators"]
 const SHAFT_KINDS = ["stairs_elevators", "landings"]
+const NON_SPAWN_ZONES = ["BALCONY", "LOGGIA", "TERRACE", "PATIO", "GARDEN", "OUTDOOR_VOID", "LIGHTWELL",
+	"SHAFT", "TRANSPORT_SHAFT", "ELEVATOR", "VOID", "AIR"]
+const ZONE_LEVEL_TOLERANCE = 0.3
 const STAIR_MARGIN = 0.25
 const CLEARANCE = 0.22
 const LOOSE_START = 0.3
@@ -111,6 +114,8 @@ class Floor:
 	var stairs_up := []
 	var stairs_out := []
 	var object_block := PackedByteArray()
+	var no_spawn := PackedByteArray()
+	var has_zones := false
 
 	func walkable(idx: int) -> bool:
 		return in_floor[idx] == 1 and raw[idx] == 0
@@ -1615,9 +1620,62 @@ func build_floor(loader, i: int, linked := false) -> Floor:
 				else:
 					fill_slits(f, s, 0.0, s.x_head + STAIR_GUARD, false, true)
 	mark_clearance(f)
+	mark_zones(loader, f)
 	collect_doors(loader, f)
 	find_rooms(f)
 	return f
+
+
+func zone_level(loader, elevation: float) -> int:
+	var best = -1
+	var best_gap = ZONE_LEVEL_TOLERANCE
+	for i in loader.levels.size():
+		var gap = abs(float(loader.levels[i]) - elevation)
+		if gap <= best_gap:
+			best_gap = gap
+			best = i
+	return best
+
+
+func mark_zones(loader, f: Floor) -> void:
+	var n = width * height
+	f.no_spawn.resize(n)
+	f.no_spawn.fill(0)
+	f.has_zones = false
+	var indoor = PackedByteArray()
+	indoor.resize(n)
+	indoor.fill(0)
+	for piece in loader.pieces("rooms"):
+		if not piece is Array or piece.size() < 5 or piece[0].size() < 3:
+			continue
+		f.has_zones = true
+		if zone_level(loader, float(piece[1])) != f.index:
+			continue
+		var holes = []
+		for h in piece[3]:
+			holes.append(plan(h))
+		var blocked_zone = str(piece[4]) in NON_SPAWN_ZONES
+		for idx in cells_in_polygon(plan(piece[0]), holes):
+			if blocked_zone:
+				f.no_spawn[idx] = 1
+			else:
+				indoor[idx] = 1
+	for idx in n:
+		if indoor[idx] == 1:
+			f.no_spawn[idx] = 0
+
+
+func door_opens_to_outside_zone(f: Floor, d) -> bool:
+	if not f.has_zones:
+		return false
+	var side_a = d.center + d.normal * EXTERIOR_PROBE
+	var side_b = d.center - d.normal * EXTERIOR_PROBE
+	var inside = side_a if in_floor_at(f, side_a) else side_b
+	var idx = cell_at(inside)
+	if idx >= 0 and f.no_spawn[idx] == 1:
+		return true
+	idx = cell_at(d.center)
+	return idx >= 0 and f.no_spawn[idx] == 1
 
 
 func mark_floor_area(loader, f: Floor) -> void:
@@ -1742,6 +1800,8 @@ func collect_doors(loader, f: Floor) -> void:
 		var id = f.doors.size()
 		f.doors.append({"id": id, "poly": poly, "center": middle, "normal": normal, "rooms": [], "cells": 0,
 			"exterior": f.index == ground and side_a != side_b})
+		if f.doors[id].exterior and door_opens_to_outside_zone(f, f.doors[id]):
+			f.doors[id].exterior = false
 		for idx in cells_in_polygon(grow(poly, DOOR_REACH)):
 			if f.walkable(idx) and f.door_of[idx] < 0:
 				f.door_of[idx] = id
@@ -2009,6 +2069,29 @@ func outward_direction(outside: PackedByteArray, p: Vector2, reach := BOUNDARY_R
 
 func add_synthetic_exit(f: Floor, comp: int) -> void:
 	var outside = exterior_mask(f)
+	var best = pick_synthetic_exit(f, comp, true)
+	if best < 0:
+		best = pick_synthetic_exit(f, comp, false)
+	if best < 0:
+		return
+	var spot = center(best)
+	var cells = PackedInt32Array()
+	for idx in cells_in_polygon(square(spot, SYNTH_EXIT_HALF + CELL)):
+		if f.walkable(idx) and center(idx).distance_to(spot) <= SYNTH_EXIT_HALF:
+			cells.append(idx)
+	if cells.is_empty():
+		cells.append(best)
+	f.exits.append(spot)
+	f.exit_cells.append(cells)
+	f.synthetic_exits.append(spot)
+	f.synthetic_normals.append(outward_direction(outside, spot, reach_used))
+
+
+var reach_used := BOUNDARY_REACH
+
+
+func pick_synthetic_exit(f: Floor, comp: int, indoor_only: bool) -> int:
+	var outside = exterior_mask(f)
 	var feet = []
 	for s in stairs:
 		if s.lo == f.index:
@@ -2025,7 +2108,7 @@ func add_synthetic_exit(f: Floor, comp: int) -> void:
 			middle += center(idx)
 			count += 1
 	if count == 0:
-		return
+		return -1
 	middle /= count
 	var best = -1
 	var best_score = -INF
@@ -2033,6 +2116,8 @@ func add_synthetic_exit(f: Floor, comp: int) -> void:
 	while best < 0 and reach <= BOUNDARY_REACH * 16.0:
 		for idx in width * height:
 			if f.component[idx] != comp or f.free[idx] == 0:
+				continue
+			if indoor_only and f.no_spawn[idx] == 1:
 				continue
 			var p = center(idx)
 			var dir = outward_direction(outside, p, reach)
@@ -2043,19 +2128,8 @@ func add_synthetic_exit(f: Floor, comp: int) -> void:
 				best_score = score
 				best = idx
 		reach *= 2.0
-	if best < 0:
-		return
-	var spot = center(best)
-	var cells = PackedInt32Array()
-	for idx in cells_in_polygon(square(spot, SYNTH_EXIT_HALF + CELL)):
-		if f.walkable(idx) and center(idx).distance_to(spot) <= SYNTH_EXIT_HALF:
-			cells.append(idx)
-	if cells.is_empty():
-		cells.append(best)
-	f.exits.append(spot)
-	f.exit_cells.append(cells)
-	f.synthetic_exits.append(spot)
-	f.synthetic_normals.append(outward_direction(outside, spot, reach))
+	reach_used = reach / 2.0 if best >= 0 else reach
+	return best
 
 
 func synthetic_score(f: Floor, idx: int, p: Vector2, feet: Array, middle: Vector2) -> float:
@@ -2293,7 +2367,7 @@ func summarize_rooms(f: Floor) -> void:
 			total += center(idx)
 			var d = f.distance[idx]
 			room.best = min(room.best, d)
-			if d < INF and f.free[idx] == 1 and f.exit[idx] == 0 and f.room_of[idx] >= 0:
+			if d < INF and f.free[idx] == 1 and f.exit[idx] == 0 and f.room_of[idx] >= 0 and f.no_spawn[idx] == 0:
 				spawn.append(idx)
 		room.center = total / max(room.cells.size(), 1)
 		spawn.sort_custom(func(a, b): return f.distance[a] < f.distance[b])
@@ -2334,7 +2408,7 @@ func count_within(f: Floor, spawn: Array, limit: float) -> int:
 
 func spawn_cell_ok(f: Floor, p: Vector2) -> bool:
 	var idx = cell_at(p)
-	return idx >= 0 and f.walkable(idx) and f.distance[idx] < INF and f.exit[idx] == 0
+	return idx >= 0 and f.walkable(idx) and f.distance[idx] < INF and f.exit[idx] == 0 and f.no_spawn[idx] == 0
 
 
 func routes_down(f: Floor) -> bool:

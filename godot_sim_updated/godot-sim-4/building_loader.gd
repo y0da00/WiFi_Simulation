@@ -13,7 +13,7 @@ const COLORS = {
 	"walls": Color(0.9, 0.9, 0.9), "railings": Color(0.3, 0.3, 0.3),
 	"stairs_elevators": Color(0.6, 0.6, 0.65), "elevators": Color(0.45, 0.45, 0.55),
 	"stairs": Color(0.6, 0.6, 0.65), "landings": Color(0.6, 0.6, 0.65),
-	"floors": Color(0.55, 0.5, 0.45), "ceilings": Color(0.8, 0.8, 0.75),
+	"floors": Color(0.58, 0.40, 0.24), "ceilings": Color(0.8, 0.8, 0.75),
 	"doors": Color(0.45, 0.28, 0.12), "windows": Color(0.2, 0.5, 1.0)}
 
 var data = {}
