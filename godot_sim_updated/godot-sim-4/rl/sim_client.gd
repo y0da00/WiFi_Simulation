@@ -10,25 +10,30 @@ const PRIVATE_COLOR = Color(1.0, 0.55, 0.1, 0.55)
 const EXIT_COLOR = Color(0.1, 0.95, 0.35)
 const MAX_EVENTS = 64
 const SPEEDS = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
-const HELP_TEXT = """CONTROLS (F1 hide)
-Camera
-  W/S/D, RMB+A   fly (Shift faster)
-  E / Q          up / down
+const HELP_TEXT = """CONTROLS (K / F1 hide)
+Mouse
+  LMB drag       pan (grab world)
+  LMB click      select box / agent / place
   RMB / Shift+RMB orbit / pan
   Wheel          zoom
+  MMB click      remove agent
+Camera
+  WASD           fly (Shift faster)
+  E / Q          up / down
   F follow   R reset   T top-down
 Agents & Floors
   Tab / N        next agent (Shift back)
-  Click          select box / agent
-  A + Click      place agent (Shift+A all)
-  MMB / X        remove agent
+  X + LMB        place agent (Shift+X all)
+  Delete         remove selected agent / box
   1-9            show floor
   PgUp / PgDn    floor up / down (or HUD)
   0 / Follow     floor follows agent
   Enter          reset simulation
-Sim & Building
+Sim & Boxes
   + / -  speed   Space  pause   M  driver
-  C ceilings     L legend       H HUD"""
+  W/S box floor  Shift+W/S 1 cm  R turn box
+  C ceilings     L legend       H HUD
+  Esc            cancel placement"""
 
 signal changed
 
@@ -54,6 +59,7 @@ var selected_slot := -1
 var speed_index := 2
 var driver_mode := "policy"
 var view_active := false
+var applying_floor := false
 
 
 func setup(m) -> void:
@@ -65,7 +71,6 @@ func setup(m) -> void:
 	hud.name = "HUD"
 	add_child(hud)
 	hud.stats_panel.visible = false
-	hud.set_help(HELP_TEXT)
 	hud.set_legend([
 		{"label": "walking", "color": Viewer.COLOR_MOVING},
 		{"label": "sprinting", "color": Viewer.COLOR_SPRINTING},
@@ -76,11 +81,26 @@ func setup(m) -> void:
 		{"label": "exit marker", "color": EXIT_COLOR},
 	])
 	hud.legend_panel.visible = false
+	if main != null and main.cam != null:
+		main.cam.can_left_pan = can_left_pan
+		main.cam.left_pan_blocked = is_left_pan_blocked
 	controls = ControlsScript.new()
 	controls.name = "ViewerControls"
 	add_child(controls)
 	controls.setup(self, main.cam if main != null else null, hud, false)
 	set_view_active(false)
+
+
+func can_left_pan(screen: Vector2) -> bool:
+	if main == null or not view_active or main.menu.visible or main.placing or main.drag_mode != "":
+		return false
+	if is_placing_agent():
+		return true
+	return main.box_under_mouse(screen) == 0
+
+
+func is_left_pan_blocked() -> bool:
+	return main == null or not view_active or main.menu.visible or main.placing or main.drag_mode != ""
 
 
 func set_view_active(active: bool) -> void:
@@ -104,7 +124,7 @@ func on_building_loaded() -> void:
 
 func on_main_floor_changed(floor_index: int) -> void:
 	if controls != null:
-		controls.sync_floor(floor_index, controls.auto_floor)
+		controls.sync_floor(floor_index, controls.auto_floor if applying_floor else false)
 
 
 func is_placing_agent() -> bool:
@@ -131,8 +151,10 @@ func apply_floor(index: int) -> void:
 	if main == null or main.levels.is_empty():
 		return
 	var val = clampi(index, 0, main.levels.size() - 1) + 1
+	applying_floor = true
 	main.floor_box.set_value_no_signal(val)
 	main.show_floors(val)
+	applying_floor = false
 
 
 func is_slot_active(slot: int) -> bool:

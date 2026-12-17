@@ -18,18 +18,21 @@ const COLOR_SLOW = Color(0.62, 0.36, 0.95)
 const COLOR_STUMBLED = Color(0.95, 0.42, 0.12)
 const COLOR_EVACUATED = Color(0.25, 0.72, 1.0)
 const COLOR_MANUAL = Color(1.0, 1.0, 1.0)
-const HELP_TEXT = """CONTROLS (F1 hide)
-Camera
-  W/S/D, RMB+A   fly (Shift faster)
-  E / Q          up / down
+const HELP_TEXT = """CONTROLS (K / F1 hide)
+Mouse
+  LMB drag       pan (grab world)
+  LMB click      select / place agent
   RMB / Shift+RMB orbit / pan
   Wheel          zoom
+  MMB click      remove agent
+Camera
+  WASD           fly (Shift faster)
+  E / Q          up / down
   F follow   R reset   T top-down
 Agents & Floors
   Tab / N        next agent (Shift back)
-  Click          select agent
-  A + Click      place agent (Shift+A all)
-  MMB / Del / X  remove agent
+  X + LMB        place agent (Shift+X all)
+  Delete         remove selected agent
   1-9            show floor
   PgUp / PgDn    floor up / down (or HUD)
   0 / Follow     floor follows agent
@@ -38,7 +41,7 @@ Sim & Overlays
   + / -  speed   Space  pause   M  driver
   Arrows walk (manual, Shift sprint)
   P route  V rays  G map  L legend  H HUD
-  Esc            back to editor"""
+  Esc            cancel / back to editor"""
 
 var world
 var camera
@@ -76,7 +79,6 @@ func setup(w) -> void:
 	hud = HudScript.new()
 	hud.name = "HUD"
 	add_child(hud)
-	hud.set_help(HELP_TEXT)
 	hud.set_legend([
 		{"label": "walking", "color": COLOR_MOVING},
 		{"label": "sprinting", "color": COLOR_SPRINTING},
@@ -103,9 +105,9 @@ func setup(w) -> void:
 	if not world.training:
 		speed_index = SPEEDS.find(snapped(Engine.time_scale, 0.25)) if SPEEDS.has(snapped(Engine.time_scale, 0.25)) else 2
 	if world.drill:
-		hud.show_toast("Drill    %s    F1 for help" % world.driver_name())
+		hud.show_toast("Drill    %s    K / F1 for controls" % world.driver_name())
 	else:
-		hud.show_toast("Driver: %s    F1 for help" % world.driver_name())
+		hud.show_toast("Driver: %s    K / F1 for controls" % world.driver_name())
 
 
 func build_building() -> void:
@@ -139,7 +141,6 @@ func show_error(w, message: String) -> void:
 	hud = HudScript.new()
 	add_child(hud)
 	hud.set_stats("Agent viewer could not start:\n%s\n\nEsc: back to the building editor" % message)
-	hud.set_help(HELP_TEXT)
 	var cam = Camera3D.new()
 	world.add_child(cam)
 
@@ -242,8 +243,8 @@ func agent_shown(c) -> bool:
 	if c.retired or c.dormant:
 		return false
 	if c.stair != null:
-		return c.stair.lo == shown_floor or c.stair.hi == shown_floor
-	return c.floor_index == shown_floor
+		return c.stair.lo <= shown_floor
+	return c.floor_index <= shown_floor
 
 
 func local_of(c, v: Vector2) -> Vector2:
@@ -345,7 +346,7 @@ func remove_controller(c) -> bool:
 		if camera != null:
 			camera.target = null
 			camera.following = false
-		hud.show_toast("Agent %d removed, no agents left (A + click to add)" % number)
+		hud.show_toast("Agent %d removed, no agents left (X + click to add)" % number)
 		return true
 	if prev != null and prev != c:
 		selected = world.controllers.find(prev)
@@ -359,11 +360,18 @@ func remove_selected() -> void:
 	remove_controller(controller())
 
 
-func shown_agent_entries() -> Array:
+func shown_agent_entries(current_only := false) -> Array:
 	var entries = []
 	for c in world.controllers:
-		if agent_shown(c):
-			entries.append({"id": c, "body": c.agent})
+		if not agent_shown(c):
+			continue
+		if current_only:
+			if c.stair != null:
+				if c.stair.lo != shown_floor and c.stair.hi != shown_floor:
+					continue
+			elif c.floor_index != shown_floor:
+				continue
+		entries.append({"id": c, "body": c.agent})
 	return entries
 
 
@@ -380,7 +388,10 @@ func pick_agent_under(screen: Vector2, radius: float):
 			for c in world.controllers:
 				if c.agent == hit.collider and agent_shown(c):
 					return c
-	return ControlsScript.pick_body_from_ray(camera, screen, shown_agent_entries(), radius)
+	var picked = ControlsScript.pick_body_from_ray(camera, screen, shown_agent_entries(true), radius)
+	if picked != null:
+		return picked
+	return ControlsScript.pick_body_from_ray(camera, screen, shown_agent_entries(false), radius)
 
 
 func select_agent_at(screen: Vector2) -> bool:
@@ -598,7 +609,7 @@ func floors_text() -> String:
 
 
 func placement_text() -> String:
-	return "Place %s  F%d  agents %d/%d" % ["ON (click)" if placing else "off (A)", shown_floor + 1,
+	return "Place %s  F%d  agents %d/%d" % ["ON (click)" if placing else "off (X)", shown_floor + 1,
 		world.controllers.size(), world.MAX_AGENTS]
 
 
@@ -613,7 +624,7 @@ func view_floor_text() -> String:
 
 func empty_text() -> String:
 	var lines = ["EVAC AGENT  driver: %s" % world.driver_name(), building_text(), view_floor_text(),
-		"No agents. A+click add, Shift+A all floors.", placement_text()]
+		"No agents. X+click add, Shift+X all floors.", placement_text()]
 	return "\n".join(lines)
 
 

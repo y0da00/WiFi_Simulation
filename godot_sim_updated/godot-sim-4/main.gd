@@ -5,6 +5,8 @@ const USERS_FILE = DATA_FOLDER + "users.db"
 const PROJECTS_FILE = DATA_FOLDER + "projects.db"
 const TICKET_FILE = DATA_FOLDER + "ticket.secret"
 const TICKET_LIFE = 30
+const SESSION_LIFE = 30 * 24 * 3600
+const SESSION_FILE = "user://session.cfg"
 const EMPTY_LIFE = 30
 const KEY_FILE = DATA_FOLDER + "server.key"
 const CERT_FILE = DATA_FOLDER + "server.crt"
@@ -100,6 +102,9 @@ var login_request = PackedByteArray()
 var login_error = ""
 var enter_port = 0
 var enter_tries = 0
+var session_token = ""
+var session_user = ""
+var using_token = false
 var scale_label = Label.new()
 var floor_box = SpinBox.new()
 var info = Label.new()
@@ -136,6 +141,9 @@ func _ready():
 	multiplayer.server_disconnected.connect(disconnected)
 	scale_label.text = "Log in to load the building"
 	update_info()
+	if load_session():
+		user_field.text = session_user
+		join_with_token()
 
 
 func start_server():
@@ -238,6 +246,26 @@ func sign_text(text):
 	return Crypto.new().hmac_digest(HashingContext.HASH_SHA256, secret, text.to_utf8_buffer()).hex_encode()
 
 
+func make_session(name):
+	var body = JSON.stringify({"name": name, "session": true, "expires": Time.get_unix_time_from_system() + SESSION_LIFE})
+	return JSON.stringify({"body": body, "sig": sign_text(body)})
+
+
+func session_name(token):
+	if not token is String:
+		return ""
+	var ticket = JSON.parse_string(token)
+	if not ticket is Dictionary or not ticket.get("body") is String or ticket.get("sig") != sign_text(ticket.body):
+		return ""
+	var body = JSON.parse_string(ticket.body)
+	if not body is Dictionary or body.get("session") != true or not body.get("name") is String or not body.get("expires") is float:
+		return ""
+	if body.expires < Time.get_unix_time_from_system():
+		return ""
+	db.query_with_bindings("SELECT name FROM users WHERE name = ?", [body.name])
+	return "" if db.query_result.is_empty() else db.query_result[0].name
+
+
 func make_ticket(name, id):
 	var body = JSON.stringify({"name": name, "project": id, "expires": Time.get_unix_time_from_system() + TICKET_LIFE})
 	return JSON.stringify({"body": body, "sig": sign_text(body)})
@@ -248,7 +276,7 @@ func check_ticket(id, bytes):
 	var answer = "Bad ticket"
 	if ticket is Dictionary and ticket.get("body") is String and ticket.get("sig") == sign_text(ticket.body):
 		var body = JSON.parse_string(ticket.body)
-		if body.project != project:
+		if body.get("project") != project:
 			answer = "This ticket is for another project"
 		elif body.expires < Time.get_unix_time_from_system():
 			answer = "The ticket expired, open the project again"
@@ -304,14 +332,22 @@ func server_tls():
 func check_login(id, bytes):
 	var request = JSON.parse_string(bytes.get_string_from_utf8())
 	var answer = login(request)
-	multiplayer.send_auth(id, answer.to_utf8_buffer())
-	if answer == "ok":
-		db.query_with_bindings("SELECT name FROM users WHERE name = ?", [request.name])
-		players[id] = db.query_result[0].name
-		multiplayer.complete_auth(id)
+	if answer != "ok":
+		multiplayer.send_auth(id, answer.to_utf8_buffer())
+		return
+	db.query_with_bindings("SELECT name FROM users WHERE name = ?", [request.name])
+	players[id] = db.query_result[0].name
+	multiplayer.send_auth(id, ("ok:" + make_session(players[id])).to_utf8_buffer())
+	multiplayer.complete_auth(id)
 
 
 func login(request):
+	if request is Dictionary and request.get("mode") == "token":
+		var name = session_name(request.get("token"))
+		if name == "":
+			return "Your saved login expired, please log in again"
+		request.name = name
+		return "ok"
 	if not request is Dictionary or not request.get("name") is String or not request.get("password") is String:
 		return "Bad login request"
 	var name = request.name
@@ -458,6 +494,7 @@ func open_project(chosen: int):
 
 @rpc("authority", "call_remote", "reliable", 1)
 func enter_project(port, ticket):
+	using_token = false
 	login_request = ticket.to_utf8_buffer()
 	enter_port = port
 	enter_tries = 0
@@ -468,6 +505,8 @@ func could_not_connect():
 	if enter_port != 0 and login_error == "" and enter_tries < 20:
 		enter_tries += 1
 		await get_tree().create_timer(0.5).timeout
+		if enter_port == 0:
+			return
 		switch_server(enter_port)
 		return
 	enter_port = 0
@@ -547,10 +586,24 @@ func join(mode):
 			status.text = "Already logged in"
 		return
 	var name = user_field.text.strip_edges()
+	if mode == "login" and pass_field.text.is_empty() and session_token != "" and name.to_lower() == session_user.to_lower():
+		join_with_token()
+		return
 	if name.is_empty() or pass_field.text.is_empty():
 		status.text = "Enter a username and a password"
 		return
 	login_request = JSON.stringify({"mode": mode, "name": name, "password": pass_field.text}).to_utf8_buffer()
+	using_token = false
+	connect_main()
+
+
+func join_with_token():
+	login_request = JSON.stringify({"mode": "token", "token": session_token}).to_utf8_buffer()
+	using_token = true
+	connect_main()
+
+
+func connect_main():
 	login_error = ""
 	var peer = ENetMultiplayerPeer.new()
 	peer.create_client(server_address, PORT)
@@ -561,9 +614,13 @@ func join(mode):
 
 func login_answer(id, bytes):
 	var answer = bytes.get_string_from_utf8()
-	if answer == "ok":
+	if answer.begins_with("ok:"):
+		save_session(answer.substr(3))
+	if answer == "ok" or answer.begins_with("ok:"):
 		multiplayer.complete_auth(id)
 	else:
+		if using_token:
+			forget_session()
 		login_error = answer
 		status.text = answer
 		multiplayer.multiplayer_peer.close.call_deferred()
@@ -575,6 +632,74 @@ func disconnected():
 	status.text = login_error if login_error != "" else "Server disconnected"
 	unload()
 	show_screen("login")
+
+
+func load_session():
+	var config = ConfigFile.new()
+	if config.load(SESSION_FILE) != OK:
+		return false
+	session_token = config.get_value("session", "token", "")
+	session_user = config.get_value("session", "name", "")
+	return session_token != "" and session_user != ""
+
+
+func save_session(token):
+	var ticket = JSON.parse_string(token)
+	var body = JSON.parse_string(ticket.body) if ticket is Dictionary and ticket.get("body") is String else null
+	if not body is Dictionary or not body.get("name") is String:
+		return
+	session_token = token
+	session_user = body.name
+	user_field.text = session_user
+	var config = ConfigFile.new()
+	config.set_value("session", "name", session_user)
+	config.set_value("session", "token", session_token)
+	config.save(SESSION_FILE)
+
+
+func forget_session():
+	session_token = ""
+	session_user = ""
+	if FileAccess.file_exists(SESSION_FILE):
+		DirAccess.remove_absolute(SESSION_FILE)
+
+
+func drop_connection():
+	var old = multiplayer.multiplayer_peer
+	enter_port = 0
+	if old is ENetMultiplayerPeer:
+		old.close()
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+
+
+func log_out():
+	get_viewport().gui_release_focus()
+	forget_session()
+	drop_connection()
+	unload()
+	pass_field.clear()
+	login_error = ""
+	status.text = "Logged out"
+	show_screen("login")
+
+
+func back_to_projects():
+	get_viewport().gui_release_focus()
+	if session_token == "":
+		log_out()
+		return
+	drop_connection()
+	unload()
+	for child in project_list.get_children():
+		child.queue_free()
+	status.text = "Loading projects ..."
+	show_screen("projects")
+	login_request = JSON.stringify({"mode": "token", "token": session_token}).to_utf8_buffer()
+	using_token = true
+	login_error = ""
+	enter_port = PORT
+	enter_tries = 0
+	switch_server(PORT)
 
 
 func show_screen(screen):
@@ -591,6 +716,8 @@ func show_screen(screen):
 
 func unload():
 	stop_placing()
+	selected = 0
+	drag_mode = ""
 	if sim_client != null:
 		sim_client.clear()
 	for id in objects.keys():
@@ -948,10 +1075,16 @@ func build_building():
 	for kind in COLORS:
 		var mat = StandardMaterial3D.new()
 		mat.albedo_color = COLORS[kind]
+		if kind == "windows":
+			mat.albedo_color = Color(0.62, 0.82, 0.95, 0.3)
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 		for apt in data.apartments:
 			for piece in apt.get(kind, []):
 				var node = make_piece(piece)
 				node.material_override = mat
+				if kind == "windows":
+					node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				var i = level_of(piece[1] + piece[2]) if kind == "floors" else level_of(piece[1] + piece[2] / 2)
 				var parent = ceilings[i] if kind == "ceilings" else floors[i] if kind == "floors" else level_nodes[i]
 				parent.add_child(node)
@@ -1258,6 +1391,14 @@ func make_ui():
 	var rows = main_ui
 	rows.position = Vector2(10, 10)
 	ui.add_child(rows)
+	var session_row = HBoxContainer.new()
+	rows.add_child(session_row)
+	for action in [["Back to projects", back_to_projects], ["Log out", log_out]]:
+		var button = Button.new()
+		button.text = action[0]
+		button.focus_mode = Control.FOCUS_NONE
+		button.pressed.connect(action[1])
+		session_row.add_child(button)
 	rows.add_child(scale_label)
 
 	var floor_row = HBoxContainer.new()
@@ -1333,6 +1474,11 @@ func make_ui():
 	add_project.focus_mode = Control.FOCUS_NONE
 	add_project.pressed.connect(func(): request_users.rpc_id(1))
 	projects_box.add_child(add_project)
+	var log_out_button = Button.new()
+	log_out_button.text = "Log out"
+	log_out_button.focus_mode = Control.FOCUS_NONE
+	log_out_button.pressed.connect(log_out)
+	projects_box.add_child(log_out_button)
 
 	column.add_child(new_box)
 	title_field.placeholder_text = "Project name"

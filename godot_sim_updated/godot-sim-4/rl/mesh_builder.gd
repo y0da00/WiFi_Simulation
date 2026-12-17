@@ -38,6 +38,9 @@ static func build(loader, parent: Node3D, transparent_doors := false, nav = null
 		if kind == "doors" and transparent_doors:
 			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 			mat.albedo_color.a = 0.35
+		if kind == "windows":
+			mat.albedo_color = Color(0.62, 0.82, 0.95, 0.3)
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		var tools = {}
 		for piece in loader.pieces(kind):
 			var i = loader.piece_level(kind, piece)

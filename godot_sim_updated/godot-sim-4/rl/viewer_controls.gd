@@ -24,12 +24,24 @@ func setup(owner_host, cam, hud_node, start_auto_floor := true) -> void:
 	camera = cam
 	hud = hud_node
 	auto_floor = start_auto_floor
+	if camera != null and camera.has_signal("left_clicked"):
+		camera.left_clicked.connect(on_left_click)
 	if hud != null:
 		hud.floor_up_pressed.connect(on_floor_up)
 		hud.floor_down_pressed.connect(on_floor_down)
 		hud.floor_top_pressed.connect(on_floor_top)
 		hud.floor_bottom_pressed.connect(on_floor_bottom)
 		hud.floor_follow_pressed.connect(on_floor_follow)
+
+
+func on_left_click(screen: Vector2) -> void:
+	if not enabled or host == null:
+		return
+	if placing:
+		if host.has_method("place_agent_at"):
+			host.place_agent_at(screen)
+	elif host.has_method("select_agent_at"):
+		host.select_agent_at(screen)
 
 
 func floor_count() -> int:
@@ -59,8 +71,6 @@ func goto_floor(index: int) -> void:
 	shown_floor = clampi(index, 0, count - 1)
 	if host != null and host.has_method("apply_floor"):
 		host.apply_floor(shown_floor)
-	if camera != null and host != null and host.has_method("floor_height"):
-		camera.focus_height(float(host.floor_height(shown_floor)))
 	if hud != null:
 		hud.set_floor_info(shown_floor, count, auto_floor)
 		hud.show_toast("Floor %d / %d" % [shown_floor + 1, count])
@@ -121,6 +131,8 @@ func handle_input(event: InputEvent) -> bool:
 				return bool(host.remove_agent_at(event.position))
 			return false
 		if event.button_index == MOUSE_BUTTON_LEFT:
+			if camera != null and camera.has_signal("left_clicked"):
+				return false
 			if placing:
 				if host.has_method("place_agent_at"):
 					host.place_agent_at(event.position)
@@ -152,9 +164,7 @@ func handle_input(event: InputEvent) -> bool:
 			if host.has_method("cycle_agent"):
 				host.cycle_agent(-1 if event.shift_pressed else 1)
 				return true
-		KEY_A:
-			if camera != null and camera.orbiting:
-				return false
+		KEY_X:
 			if event.shift_pressed:
 				if host.has_method("add_agents_all_floors"):
 					host.add_agents_all_floors()
@@ -164,7 +174,7 @@ func handle_input(event: InputEvent) -> bool:
 				if hud != null:
 					hud.show_toast("Placement mode on: left click on floor %d" % (shown_floor + 1) if placing else "Placement mode off")
 				return true
-		KEY_DELETE, KEY_X:
+		KEY_DELETE:
 			if host.has_method("remove_selected_agent"):
 				host.remove_selected_agent()
 				return true
@@ -172,7 +182,7 @@ func handle_input(event: InputEvent) -> bool:
 			if hud != null:
 				hud.toggle_all()
 				return true
-		KEY_F1, KEY_SLASH, KEY_QUESTION:
+		KEY_F1, KEY_K, KEY_SLASH, KEY_QUESTION:
 			if hud != null:
 				hud.toggle_help()
 				return true

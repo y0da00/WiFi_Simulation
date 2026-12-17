@@ -10,17 +10,30 @@ const TOAST_SECONDS = 2.5
 const EDGE_MARGIN = 8.0
 const PANEL_MARGIN = 5
 const FONT_SIZE = 11
+const CONTROLS_FONT_SIZE = 10
+const CONTROLS_COL_SEP = 12
+const CONTROLS_ROW_SEP = 6
 const STAMINA_FONT_SIZE = 12
 const TOAST_FONT_SIZE = 12
 const SUMMARY_FONT_SIZE = 13
+const TEXT_COLOR = Color(0.95, 0.97, 1.0)
+const HEADER_COLOR = Color(0.62, 0.84, 1.0)
+const SHADOW_COLOR = Color(0.0, 0.0, 0.0, 0.88)
+
+static var controls_open := true
 
 var root := Control.new()
 var stats_panel := PanelContainer.new()
 var stats_scroll := ScrollContainer.new()
 var stats := Label.new()
+var btn_controls := Button.new()
 var help_panel := PanelContainer.new()
 var help_scroll := ScrollContainer.new()
+var help_content := VBoxContainer.new()
 var help := Label.new()
+var controls_grid := GridContainer.new()
+var controls_cols := []
+var using_structured_help := false
 var legend_panel := PanelContainer.new()
 var legend_box := VBoxContainer.new()
 var legend_rows := GridContainer.new()
@@ -45,6 +58,7 @@ var btn_normal_style := StyleBoxFlat.new()
 var btn_hover_style := StyleBoxFlat.new()
 var btn_pressed_style := StyleBoxFlat.new()
 var btn_follow_active_style := StyleBoxFlat.new()
+var btn_controls_active_style := StyleBoxFlat.new()
 var toast_left := 0.0
 var mono := SystemFont.new()
 var hud_size := Vector2(1152.0, 648.0)
@@ -58,35 +72,45 @@ func _ready() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.focus_mode = Control.FOCUS_NONE
 	add_child(root)
-	var style = panel_style(Color(0.05, 0.06, 0.08, 0.76), PANEL_MARGIN)
-	var summary_style = panel_style(Color(0.04, 0.06, 0.09, 0.92), 10)
-	var nav_style = panel_style(Color(0.05, 0.06, 0.08, 0.84), PANEL_MARGIN)
+	var style = panel_style(Color(0.04, 0.05, 0.08, 0.60), PANEL_MARGIN, Color(0.36, 0.44, 0.54, 0.42))
+	var summary_style = panel_style(Color(0.04, 0.05, 0.08, 0.64), 10, Color(0.42, 0.50, 0.62, 0.52))
+	var nav_style = panel_style(Color(0.04, 0.05, 0.08, 0.62), PANEL_MARGIN, Color(0.36, 0.44, 0.54, 0.46))
 	init_button_styles()
 	for panel in [stats_panel, help_panel, legend_panel]:
 		panel.add_theme_stylebox_override("panel", style)
 		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		panel.focus_mode = Control.FOCUS_NONE
 		root.add_child(panel)
+	help_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	summary_panel.add_theme_stylebox_override("panel", summary_style)
 	summary_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	summary_panel.focus_mode = Control.FOCUS_NONE
 	summary_panel.visible = false
 	root.add_child(summary_panel)
-	for label in [stats, help, summary]:
-		label.add_theme_font_override("font", mono)
-		label.add_theme_constant_override("line_spacing", 0)
-		label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		label.focus_mode = Control.FOCUS_NONE
-	stats.add_theme_font_size_override("font_size", FONT_SIZE)
-	help.add_theme_font_size_override("font_size", FONT_SIZE)
-	summary.add_theme_font_size_override("font_size", SUMMARY_FONT_SIZE)
+	style_label(stats, FONT_SIZE)
+	style_label(help, CONTROLS_FONT_SIZE)
+	style_label(summary, SUMMARY_FONT_SIZE)
 	configure_scroll(stats_scroll)
 	stats_scroll.add_child(stats)
 	stats_panel.add_child(stats_scroll)
 	configure_scroll(help_scroll)
-	help_scroll.add_child(help)
+	help_scroll.mouse_filter = Control.MOUSE_FILTER_PASS
+	help_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	controls_grid.columns = 2
+	controls_grid.add_theme_constant_override("h_separation", CONTROLS_COL_SEP)
+	controls_grid.add_theme_constant_override("v_separation", CONTROLS_ROW_SEP)
+	controls_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	help.visible = false
+	help_content.add_child(controls_grid)
+	help_content.add_child(help)
+	help_scroll.add_child(help_content)
 	help_panel.add_child(help_scroll)
-	help_panel.visible = false
+	style_button(btn_controls, "Controls", "Show/hide controls (K / F1)", Vector2(76, 22))
+	btn_controls.pressed.connect(toggle_help)
+	root.add_child(btn_controls)
+	set_controls(default_controls())
+	help_panel.visible = controls_open
+	update_controls_button()
 	configure_scroll(summary_scroll)
 	summary_scroll.add_child(summary)
 	summary_panel.add_child(summary_scroll)
@@ -97,6 +121,7 @@ func _ready() -> void:
 	legend_rows.add_theme_constant_override("v_separation", 2)
 	legend_rows.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var title = legend_label("LEGEND  (L hide)")
+	title.add_theme_color_override("font_color", HEADER_COLOR)
 	legend_box.add_child(title)
 	legend_box.add_child(legend_rows)
 	legend_panel.add_child(legend_box)
@@ -105,9 +130,7 @@ func _ready() -> void:
 	stamina_panel.add_theme_stylebox_override("panel", style)
 	stamina_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	stamina_panel.focus_mode = Control.FOCUS_NONE
-	stamina_label.add_theme_font_override("font", mono)
-	stamina_label.add_theme_font_size_override("font_size", STAMINA_FONT_SIZE)
-	stamina_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	style_label(stamina_label, STAMINA_FONT_SIZE)
 	stamina_bar.custom_minimum_size = Vector2(210, 10)
 	stamina_bar.min_value = 0.0
 	stamina_bar.max_value = 1.0
@@ -115,7 +138,7 @@ func _ready() -> void:
 	stamina_bar.show_percentage = false
 	stamina_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var back = StyleBoxFlat.new()
-	back.bg_color = Color(0.15, 0.15, 0.18, 0.9)
+	back.bg_color = Color(0.10, 0.12, 0.16, 0.62)
 	back.set_corner_radius_all(3)
 	stamina_fill.bg_color = Color(0.2, 0.82, 0.34)
 	stamina_fill.set_corner_radius_all(3)
@@ -130,6 +153,7 @@ func _ready() -> void:
 	root.add_child(stamina_panel)
 	toast.add_theme_font_override("font", mono)
 	toast.add_theme_font_size_override("font_size", TOAST_FONT_SIZE)
+	toast.add_theme_color_override("font_color", TEXT_COLOR)
 	toast.add_theme_color_override("font_outline_color", Color.BLACK)
 	toast.add_theme_constant_override("outline_size", 4)
 	toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -143,6 +167,106 @@ func _ready() -> void:
 	call_deferred("update_scale")
 
 
+func style_label(label: Label, font_size: int, color := TEXT_COLOR) -> void:
+	label.add_theme_font_override("font", mono)
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", color)
+	label.add_theme_color_override("font_shadow_color", SHADOW_COLOR)
+	label.add_theme_constant_override("shadow_offset_x", 1)
+	label.add_theme_constant_override("shadow_offset_y", 1)
+	label.add_theme_constant_override("line_spacing", 0)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.focus_mode = Control.FOCUS_NONE
+
+
+func default_controls() -> Array:
+	return [
+		[
+			{"title": "MOUSE", "rows": [
+				["LMB drag", "pan (grab world)"],
+				["LMB click", "select / place"],
+				["RMB drag", "orbit camera"],
+				["Shift+RMB", "pan camera"],
+				["Wheel", "zoom"],
+				["MMB click", "remove agent"],
+			]},
+			{"title": "CAMERA", "rows": [
+				["WASD", "fly (Shift fast)"],
+				["E / Q", "up / down"],
+				["F / R / T", "follow/reset/top"],
+			]},
+			{"title": "BOXES & BUILDING", "rows": [
+				["LMB box", "select / drag"],
+				["W / S", "box floor"],
+				["Shift+W/S", "box nudge 1 cm"],
+				["R/Shift+R", "turn box"],
+				["Delete", "remove box"],
+				["C", "toggle ceilings"],
+			]},
+		],
+		[
+			{"title": "AGENTS & FLOORS", "rows": [
+				["X + LMB", "place agent"],
+				["Shift+X", "add all floors"],
+				["Delete", "remove agent"],
+				["Tab / N", "next (Shift prev)"],
+				["1-9", "show floor"],
+				["PgUp/PgDn", "floor up / down"],
+				["0", "floor follows"],
+			]},
+			{"title": "SIM & VIEW", "rows": [
+				["Space", "pause / resume"],
+				["+ / -", "sim speed"],
+				["Enter", "reset / restart"],
+				["M", "cycle driver"],
+				["Arrows", "walk (+Shift run)"],
+				["P / V / G", "route/rays/map"],
+				["L / H", "legend / HUD"],
+				["K / F1", "toggle controls"],
+				["Esc", "cancel / back"],
+			]},
+		],
+	]
+
+
+func set_controls(columns_data: Array) -> void:
+	for child in controls_grid.get_children():
+		controls_grid.remove_child(child)
+		child.queue_free()
+	controls_cols.clear()
+	for col_sections in columns_data:
+		var col = VBoxContainer.new()
+		col.add_theme_constant_override("separation", 4)
+		col.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		for sec in col_sections:
+			var sec_box = VBoxContainer.new()
+			sec_box.add_theme_constant_override("separation", 1)
+			sec_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			var hdr = Label.new()
+			hdr.text = str(sec["title"])
+			style_label(hdr, CONTROLS_FONT_SIZE, HEADER_COLOR)
+			sec_box.add_child(hdr)
+			var lines = []
+			for row in sec["rows"]:
+				lines.append("%-10s %s" % [str(row[0]), str(row[1])])
+			var body = Label.new()
+			body.text = "\n".join(lines)
+			style_label(body, CONTROLS_FONT_SIZE)
+			sec_box.add_child(body)
+			col.add_child(sec_box)
+		controls_grid.add_child(col)
+		controls_cols.append(col)
+	controls_grid.visible = true
+	help.visible = false
+	using_structured_help = true
+	if help_panel.visible:
+		place_help()
+
+
+func update_controls_button() -> void:
+	btn_controls.add_theme_stylebox_override("normal", btn_controls_active_style if help_panel.visible else btn_normal_style)
+
+
 func configure_scroll(scroll: ScrollContainer) -> void:
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
@@ -152,10 +276,11 @@ func configure_scroll(scroll: ScrollContainer) -> void:
 
 
 func init_button_styles() -> void:
-	btn_normal_style = button_style(Color(0.14, 0.17, 0.22, 0.94), Color(0.34, 0.40, 0.48, 0.85))
-	btn_hover_style = button_style(Color(0.22, 0.28, 0.36, 0.98), Color(0.55, 0.68, 0.85, 0.95))
-	btn_pressed_style = button_style(Color(0.09, 0.12, 0.16, 0.98), Color(0.45, 0.55, 0.68, 0.95))
-	btn_follow_active_style = button_style(Color(0.12, 0.34, 0.20, 0.96), Color(0.28, 0.78, 0.42, 0.95))
+	btn_normal_style = button_style(Color(0.10, 0.13, 0.18, 0.62), Color(0.38, 0.46, 0.56, 0.68))
+	btn_hover_style = button_style(Color(0.18, 0.24, 0.33, 0.78), Color(0.58, 0.72, 0.88, 0.88))
+	btn_pressed_style = button_style(Color(0.07, 0.10, 0.14, 0.78), Color(0.45, 0.55, 0.68, 0.88))
+	btn_follow_active_style = button_style(Color(0.10, 0.34, 0.20, 0.72), Color(0.28, 0.78, 0.42, 0.88))
+	btn_controls_active_style = button_style(Color(0.12, 0.24, 0.38, 0.72), Color(0.42, 0.70, 0.96, 0.88))
 
 
 func button_style(bg: Color, border: Color) -> StyleBoxFlat:
@@ -179,6 +304,11 @@ func style_button(btn: Button, text: String, tip: String, min_size: Vector2) -> 
 	btn.focus_mode = Control.FOCUS_NONE
 	btn.add_theme_font_override("font", mono)
 	btn.add_theme_font_size_override("font_size", FONT_SIZE)
+	btn.add_theme_color_override("font_color", TEXT_COLOR)
+	btn.add_theme_color_override("font_hover_color", Color.WHITE)
+	btn.add_theme_color_override("font_pressed_color", TEXT_COLOR)
+	btn.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.65))
+	btn.add_theme_constant_override("outline_size", 1)
 	btn.add_theme_stylebox_override("normal", btn_normal_style)
 	btn.add_theme_stylebox_override("hover", btn_hover_style)
 	btn.add_theme_stylebox_override("pressed", btn_pressed_style)
@@ -193,10 +323,8 @@ func build_floor_nav(nav_style: StyleBoxFlat) -> void:
 	floor_box.mouse_filter = Control.MOUSE_FILTER_PASS
 	floor_label.text = "Floor 1 / 1"
 	floor_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	floor_label.add_theme_font_override("font", mono)
-	floor_label.add_theme_font_size_override("font_size", FONT_SIZE)
+	style_label(floor_label, FONT_SIZE)
 	floor_label.mouse_filter = Control.MOUSE_FILTER_PASS
-	floor_label.focus_mode = Control.FOCUS_NONE
 	var up_row = HBoxContainer.new()
 	up_row.add_theme_constant_override("separation", 3)
 	up_row.mouse_filter = Control.MOUSE_FILTER_PASS
@@ -247,9 +375,12 @@ func on_follow_pressed() -> void:
 	floor_follow_pressed.emit()
 
 
-func panel_style(color: Color, margin: int) -> StyleBoxFlat:
+func panel_style(color: Color, margin: int, border := Color(0.0, 0.0, 0.0, 0.0)) -> StyleBoxFlat:
 	var style = StyleBoxFlat.new()
 	style.bg_color = color
+	if border.a > 0.0:
+		style.border_color = border
+		style.set_border_width_all(1)
 	style.set_corner_radius_all(4)
 	style.set_content_margin_all(margin)
 	return style
@@ -258,11 +389,7 @@ func panel_style(color: Color, margin: int) -> StyleBoxFlat:
 func legend_label(text: String) -> Label:
 	var label = Label.new()
 	label.text = text
-	label.add_theme_font_override("font", mono)
-	label.add_theme_font_size_override("font_size", FONT_SIZE)
-	label.add_theme_constant_override("line_spacing", 0)
-	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	label.focus_mode = Control.FOCUS_NONE
+	style_label(label, FONT_SIZE)
 	return label
 
 
@@ -292,6 +419,7 @@ func update_scale() -> void:
 func layout_panels() -> void:
 	place_legend()
 	place_floor_nav()
+	place_controls_button()
 	place_stats()
 	place_help()
 	place_stamina()
@@ -344,21 +472,43 @@ func place_stats() -> void:
 	stats_panel.position = Vector2(EDGE_MARGIN, EDGE_MARGIN)
 
 
+func place_controls_button() -> void:
+	btn_controls.reset_size()
+	btn_controls.position = Vector2(maxf(EDGE_MARGIN, hud_size.x - btn_controls.size.x - EDGE_MARGIN), EDGE_MARGIN)
+
+
 func place_help() -> void:
 	if not help_panel.visible:
 		return
-	var content = help.get_minimum_size()
-	var max_w = max(160.0, min(hud_size.x * 0.44, 380.0) - float(PANEL_MARGIN * 2))
+	place_controls_button()
+	var top_y = btn_controls.position.y + btn_controls.size.y + 4.0
+	var max_w = maxf(170.0, minf(hud_size.x * 0.48, 460.0) - float(PANEL_MARGIN * 2))
 	var bottom_reserve = (floor_panel.size.y + EDGE_MARGIN) if floor_panel.visible else 0.0
-	var max_h = max(80.0, hud_size.y - EDGE_MARGIN * 2.0 - bottom_reserve - float(PANEL_MARGIN * 2))
+	var max_h = maxf(64.0, hud_size.y - top_y - EDGE_MARGIN - bottom_reserve - float(PANEL_MARGIN * 2))
+	var content: Vector2
+	if using_structured_help and controls_cols.size() >= 2:
+		var s0 = controls_cols[0].get_combined_minimum_size()
+		var s1 = controls_cols[1].get_combined_minimum_size()
+		var two_w = s0.x + s1.x + float(CONTROLS_COL_SEP)
+		var use_two = two_w <= max_w and hud_size.x >= 780.0
+		controls_grid.columns = 2 if use_two else 1
+		if use_two:
+			content = Vector2(two_w, maxf(s0.y, s1.y))
+		else:
+			content = Vector2(maxf(s0.x, s1.x), s0.y + s1.y + float(CONTROLS_ROW_SEP))
+	elif using_structured_help:
+		controls_grid.columns = 1
+		content = controls_grid.get_combined_minimum_size()
+	else:
+		content = help.get_minimum_size()
 	var need_v = content.y > max_h
 	var need_h = content.x > max_w
-	var scroll_w = min(content.x + (14.0 if need_v else 0.0), max_w)
-	var scroll_h = min(content.y + (14.0 if need_h else 0.0), max_h)
+	var scroll_w = minf(content.x + (14.0 if need_v else 0.0), max_w)
+	var scroll_h = minf(content.y + (14.0 if need_h else 0.0), max_h)
 	help_scroll.custom_minimum_size = Vector2(scroll_w, scroll_h)
-	help_scroll.mouse_filter = Control.MOUSE_FILTER_PASS if (need_v or need_h) else Control.MOUSE_FILTER_IGNORE
+	help_scroll.mouse_filter = Control.MOUSE_FILTER_STOP if (need_v or need_h) else Control.MOUSE_FILTER_PASS
 	help_panel.reset_size()
-	help_panel.position = Vector2(max(EDGE_MARGIN, hud_size.x - help_panel.size.x - EDGE_MARGIN), EDGE_MARGIN)
+	help_panel.position = Vector2(maxf(EDGE_MARGIN, hud_size.x - help_panel.size.x - EDGE_MARGIN), top_y)
 
 
 func place_floor_nav() -> void:
@@ -381,6 +531,9 @@ func place_stamina() -> void:
 
 func set_help(text: String) -> void:
 	help.text = text
+	controls_grid.visible = false
+	help.visible = true
+	using_structured_help = false
 	if help_panel.visible:
 		place_help()
 
@@ -406,7 +559,9 @@ func set_legend(entries: Array) -> void:
 
 
 func toggle_help() -> void:
-	help_panel.visible = not help_panel.visible
+	controls_open = not help_panel.visible
+	help_panel.visible = controls_open
+	update_controls_button()
 	if help_panel.visible:
 		place_help()
 
