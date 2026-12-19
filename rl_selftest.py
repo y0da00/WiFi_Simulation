@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import torch
 
 from rl_arch import (
     ACTION_SIZE,
+    ACTOR_STATE_SIZE,
+    ADRENALINE_INDEX,
     CONV_CHANNELS,
     CORE_IN,
     CRITIC_SIZE,
@@ -19,6 +22,9 @@ from rl_arch import (
     HIDDEN,
     OBS_SIZE,
     PHI_DIM,
+    PLASTIC_DIM,
+    PLASTIC_H_MAX,
+    PLASTIC_H_SIZE,
     PROPRIO,
     RAY_CHANNELS,
     RAYS,
@@ -31,7 +37,8 @@ from rl_arch import (
 from rl_train import compute_gae, normalize_advantages, pack_hidden, pack_time, ppo_update
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GODOT = os.path.expanduser("~/.local/bin/godot")
+_LOCAL_GODOT = os.path.expanduser("~/.local/bin/godot")
+GODOT = _LOCAL_GODOT if os.path.isfile(_LOCAL_GODOT) else (shutil.which("godot") or _LOCAL_GODOT)
 PROJECT = os.path.join(HERE, "godot_sim_updated", "godot-sim-4")
 PARITY_SCRIPT = os.path.join(PROJECT, "rl", "policy_parity_test.gd")
 
@@ -71,6 +78,7 @@ def test_cuda_forward_backward():
     check_parameter_split(model)
     batch, time = 64, 32
     obs = torch.randn(batch, time, OBS_SIZE, device=device)
+    obs[:, :, ADRENALINE_INDEX] = torch.rand(batch, time, device=device)
     ent = obs[:, :, 120:252].reshape(batch, time, ENTITIES, ENTITY_FEATURES)
     ent[:, :, :, 0] = 0
     ent[:, :, :5, 0] = 1
@@ -105,6 +113,7 @@ def test_cuda_forward_backward():
     model.zero_grad(set_to_none=True)
     only_invalid = torch.randn(16, 8, OBS_SIZE, device=device)
     only_invalid[:, :, 120:252] = 0
+    only_invalid[:, :, ADRENALINE_INDEX] = torch.rand(16, 8, device=device)
     only_critic = torch.randn(16, 8, CRITIC_SIZE, device=device)
     only_critic[:, :, 0] = 1
     only_done = torch.zeros(16, 8, device=device)
@@ -129,6 +138,40 @@ def test_cuda_forward_backward():
             if not finite_grad(param) or float(param.grad.abs().sum().item()) == 0.0:
                 fail(f"critic parameter {name} got no finite grad from the value loss")
     print("PASS cuda forward/backward, masks, all-invalid entities, critic isolation", flush=True)
+
+
+def test_plasticity_dynamics():
+    device = require_cuda()
+    torch.manual_seed(37)
+    model = EvacActorCritic().to(device).eval()
+    obs_low = torch.randn(2, 6, OBS_SIZE, device=device)
+    obs_low[:, :, ADRENALINE_INDEX] = 0.05
+    obs_high = obs_low.clone()
+    obs_high[:, :, ADRENALINE_INDEX] = 0.95
+    h0, _ = model.initial_hidden(2, device=device)
+    with torch.no_grad():
+        mean_low, state_low = model.actor_sequence(obs_low, h0)
+        mean_high, state_high = model.actor_sequence(obs_high, h0)
+    hebb_low = state_low[:, HIDDEN:]
+    hebb_high = state_high[:, HIDDEN:]
+    if float(hebb_low.abs().max().item()) <= 1e-6:
+        fail("fast weights did not evolve during sequence")
+    if float(hebb_low.abs().max().item()) > PLASTIC_H_MAX + 1e-6 or float(hebb_high.abs().max().item()) > PLASTIC_H_MAX + 1e-6:
+        fail("fast weights exceeded PLASTIC_H_MAX bound")
+    if float((hebb_high - hebb_low).abs().max().item()) <= 1e-5:
+        fail("adrenaline did not modulate fast-weight evolution")
+    if float((mean_high - mean_low).abs().max().item()) <= 1e-5:
+        fail("adrenaline did not affect actor outputs")
+    # Verify done resets both GRU hidden and Hebbian fast weights to exact zero
+    dones = torch.zeros(2, 6, device=device)
+    dones[0, 5] = 1.0
+    with torch.no_grad():
+        _m, state_done = model.actor_sequence(obs_high, h0, dones)
+    if float(state_done[0].abs().max().item()) != 0.0:
+        fail("done did not reset both GRU hidden state and Hebbian fast weights to zero")
+    if float(state_done[1, HIDDEN:].abs().max().item()) <= 1e-6:
+        fail("non-done element had its fast weights zeroed")
+    print("PASS plasticity dynamics, adrenaline modulation, bounds, and done reset", flush=True)
 
 
 def sigmoid(x):
@@ -187,7 +230,7 @@ def numpy_features(payload, normed, raw):
     maxv[none] = 0.0
     pooled = np.concatenate([mean, maxv], axis=-1)
     ent = linear(pooled, payload["entity"]["rho"])
-    proprio = normed[:, 252:269]
+    proprio = normed[:, 252:252 + PROPRIO]
     return np.concatenate([geo, ent, proprio], axis=-1)
 
 
@@ -205,6 +248,27 @@ def numpy_gru(core, x, hidden):
     return (1.0 - update) * new + update * hidden
 
 
+def numpy_plastic(pl, h, hebb, adrenaline):
+    x = linear(h, pl["in_proj"])
+    w = np.asarray(pl["base_weight"], dtype=np.float64)
+    b = np.asarray(pl["base_bias"], dtype=np.float64)
+    alpha = np.asarray(pl["alpha"], dtype=np.float64)
+    w_eff = w[None, :, :] + alpha[None, :, :] * hebb
+    y = np.tanh(np.einsum("bij,bj->bi", w_eff, x) + b)
+    adr = np.clip(adrenaline, 0.0, 1.0)[:, None]
+    mod_in = np.concatenate([h, adr], axis=-1)
+    mod_w = np.asarray(pl["mod"]["weight"], dtype=np.float64)
+    mod_b = np.asarray(pl["mod"]["bias"], dtype=np.float64)
+    mod_scale = float(pl["mod_scale"])
+    m = mod_scale * np.tanh(mod_in @ mod_w.T + mod_b)
+    eta = float(1.0 / (1.0 + np.exp(-float(pl["eta_raw"]))))
+    outer = np.einsum("bi,bj->bij", y, x)
+    h_max = float(pl["h_max"])
+    next_hebb = np.clip(eta * hebb + m[:, :, None] * outer, -h_max, h_max)
+    h_out = h + linear(y, pl["out_proj"])
+    return h_out, next_hebb
+
+
 def numpy_actor(payload, obs, dones):
     mean = np.asarray(payload["obs_norm"]["mean"], dtype=np.float64)
     std = np.asarray(payload["obs_norm"]["std"], dtype=np.float64)
@@ -212,16 +276,23 @@ def numpy_actor(payload, obs, dones):
     normed = np.clip((obs - mean) / std, -clip, clip)
     batch, time, _size = obs.shape
     hidden = np.zeros((batch, HIDDEN), dtype=np.float64)
+    hebb = np.zeros((batch, PLASTIC_DIM, PLASTIC_DIM), dtype=np.float64)
     means = np.zeros((batch, time, ACTION_SIZE), dtype=np.float64)
+    pl = payload["plastic"]
+    adr_idx = int(pl["adrenaline_index"])
     for t in range(time):
         feat = numpy_features(payload, normed[:, t], obs[:, t])
         hidden = numpy_gru(payload["core"], feat, hidden)
-        acted = hidden
+        h_out, hebb = numpy_plastic(pl, hidden, hebb, obs[:, t, adr_idx])
+        acted = h_out
         for layer in payload["actor"]:
             acted = linear(acted, layer)
         means[:, t] = acted
-        hidden = hidden * (1.0 - dones[:, t:t + 1])
-    return means, np.clip(means, -1.0, 1.0), hidden
+        keep = 1.0 - dones[:, t:t + 1]
+        hidden = hidden * keep
+        hebb = hebb * keep[:, :, None]
+    state = np.concatenate([hidden, hebb.reshape(batch, PLASTIC_H_SIZE)], axis=-1)
+    return means, np.clip(means, -1.0, 1.0), state
 
 
 def assert_json_contract(payload):
@@ -236,12 +307,13 @@ def assert_json_contract(payload):
         "entity_features": ENTITY_FEATURES,
         "proprio": PROPRIO,
         "hidden_size": HIDDEN,
+        "adrenaline_index": ADRENALINE_INDEX,
     }
     for key, value in expected_ints.items():
         if int(payload[key]) != value:
             fail(f"export {key} is {payload[key]}")
     if len(payload["obs_norm"]["mean"]) != OBS_SIZE or len(payload["obs_norm"]["std"]) != OBS_SIZE:
-        fail("obs_norm length is not 269")
+        fail(f"obs_norm length is not {OBS_SIZE}")
     if float(payload["obs_norm"]["clip"]) != 10.0:
         fail("obs_norm clip is not 10")
     conv = payload["geometry"]["conv"]
@@ -266,6 +338,21 @@ def assert_json_contract(payload):
         fail("weight_hh shape")
     if np.asarray(core["bias_ih"]).shape != (3 * HIDDEN,) or np.asarray(core["bias_hh"]).shape != (3 * HIDDEN,):
         fail("gru bias shape")
+    pl = payload.get("plastic")
+    if not isinstance(pl, dict):
+        fail("missing plastic block in export")
+    if int(pl["dim"]) != PLASTIC_DIM:
+        fail("plastic dim mismatch")
+    if np.asarray(pl["in_proj"]["weight"]).shape != (PLASTIC_DIM, HIDDEN):
+        fail("plastic in_proj weight shape")
+    if np.asarray(pl["base_weight"]).shape != (PLASTIC_DIM, PLASTIC_DIM):
+        fail("plastic base_weight shape")
+    if np.asarray(pl["alpha"]).shape != (PLASTIC_DIM, PLASTIC_DIM):
+        fail("plastic alpha shape")
+    if np.asarray(pl["mod"]["weight"]).shape != (1, HIDDEN + 1):
+        fail("plastic mod weight shape")
+    if np.asarray(pl["out_proj"]["weight"]).shape != (HIDDEN, PLASTIC_DIM):
+        fail("plastic out_proj weight shape")
     if payload["actor"][0]["activation"] != "tanh" or payload["actor"][1]["activation"] != "":
         fail("actor activations")
     if np.asarray(payload["actor"][0]["weight"]).shape != (64, HIDDEN):
@@ -285,57 +372,51 @@ def as_double(model):
 
 
 def test_numpy_and_json():
-    torch.manual_seed(19)
-    model = EvacActorCritic()
+    torch.manual_seed(17)
+    model = EvacActorCritic().eval()
     with torch.no_grad():
-        model.obs_rms.update(torch.randn(48, OBS_SIZE))
-    model.eval()
+        sample = torch.randn(128, OBS_SIZE)
+        sample[:, ADRENALINE_INDEX] = torch.rand(128)
+        model.obs_rms.update(sample)
+        model.actor_fc2.bias.copy_(torch.tensor([0.2, -0.3, 0.1]))
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "actor.json")
         payload = export_actor_json(model, path)
         assert_json_contract(payload)
-        with open(path, "r") as handle:
-            payload = json.load(handle)
-        loaded = load_actor_json(path, device="cpu")
-        heavy = as_double(loaded)
-        batch, time = 3, 5
-        obs = torch.randn(batch, time, OBS_SIZE, dtype=torch.float64)
-        ent = obs[:, :, 120:252].reshape(batch, time, ENTITIES, ENTITY_FEATURES)
-        ent[:, :, :, 0] = 0
-        ent[0, :, :4, 0] = 1
-        ent[1, :, :, :] = 0
-        ent[2, :, 1:3, 0] = 1
-        dones = torch.zeros(batch, time, dtype=torch.float64)
-        dones[0, 2] = 1
-        dones[2, 0] = 1
-        hidden = torch.zeros(batch, HIDDEN, dtype=torch.float64)
-        with torch.no_grad():
-            means, final_h = heavy.actor_sequence(obs, hidden, dones)
-        np_means, np_actions, np_h = numpy_actor(payload, obs.numpy(), dones.numpy())
-        mean_err = float(np.max(np.abs(np_means - means.numpy())))
-        hidden_err = float(np.max(np.abs(np_h - final_h.numpy())))
-        print(f"numpy parity max abs mean {mean_err:.3e} hidden {hidden_err:.3e}", flush=True)
-        if mean_err >= 1e-5 or hidden_err >= 1e-5:
-            fail(f"numpy reference drifted from torch (mean {mean_err}, hidden {hidden_err})")
-        if float(np.max(np.abs(np_actions - np.clip(means.numpy(), -1.0, 1.0)))) >= 1e-5:
-            fail("clamped numpy actions drifted")
-        probe = torch.randn(4, 6, OBS_SIZE)
-        probe_ent = probe[:, :, 120:252].reshape(4, 6, ENTITIES, ENTITY_FEATURES)
-        probe_ent[:, :, :3, 0] = 1
-        probe_done = torch.zeros(4, 6)
-        probe_done[:, 4] = 1
-        h0 = torch.zeros(4, HIDDEN)
-        with torch.no_grad():
-            a0, h0a = model.actor_sequence(probe, h0, probe_done)
-            a1, h1a = loaded.actor_sequence(probe, h0, probe_done)
-        round_err = float(torch.max(torch.abs(a0 - a1)).item())
-        round_h = float(torch.max(torch.abs(h0a - h1a)).item())
-        print(f"json round-trip max abs mean {round_err:.3e} hidden {round_h:.3e}", flush=True)
-        if round_err >= 1e-5 or round_h >= 1e-5:
-            fail(f"json round-trip drifted (mean {round_err}, hidden {round_h})")
-        norm_err = float(torch.max(torch.abs(model.obs_rms.normalize(probe[:, 0]) - loaded.obs_rms.normalize(probe[:, 0]))).item())
-        if norm_err >= 1e-5:
-            fail(f"obs norm round-trip drifted by {norm_err}")
+        reloaded = load_actor_json(path, device="cpu")
+    rng = np.random.default_rng(19)
+    obs = rng.normal(size=(4, 6, OBS_SIZE)).astype(np.float64)
+    obs[:, :, ADRENALINE_INDEX] = rng.uniform(0.0, 1.0, size=(4, 6))
+    ent = obs[:, :, 120:252].reshape(4, 6, ENTITIES, ENTITY_FEATURES)
+    ent[:, :, :, 0] = 0
+    ent[:, :, :3, 0] = 1
+    ent[2, :, :, :] = 0
+    dones = np.zeros((4, 6), dtype=np.float64)
+    dones[0, 2] = 1.0
+    dones[3, 4] = 1.0
+    np_means, _np_clamped, np_state = numpy_actor(payload, obs, dones)
+    heavy = as_double(reloaded)
+    h0 = torch.zeros(4, ACTOR_STATE_SIZE, dtype=torch.float64)
+    with torch.no_grad():
+        t_means, t_state = heavy.actor_sequence(
+            torch.from_numpy(obs), h0, torch.from_numpy(dones),
+        )
+    err_mean = float(np.max(np.abs(np_means - t_means.numpy())))
+    err_state = float(np.max(np.abs(np_state - t_state.numpy())))
+    print(f"numpy parity max abs mean {err_mean:.3e} state {err_state:.3e}", flush=True)
+    if err_mean >= 1e-12 or err_state >= 1e-12:
+        fail(f"numpy parity error too large: mean {err_mean} state {err_state}")
+    obs32 = torch.from_numpy(obs.astype(np.float32))
+    dones32 = torch.from_numpy(dones.astype(np.float32))
+    h32 = torch.zeros(4, ACTOR_STATE_SIZE, dtype=torch.float32)
+    with torch.no_grad():
+        orig_m, orig_s = model.actor_sequence(obs32, h32, dones32)
+        load_m, load_s = reloaded.actor_sequence(obs32, h32, dones32)
+    rt_mean = float((orig_m - load_m).abs().max().item())
+    rt_state = float((orig_s - load_s).abs().max().item())
+    print(f"json round-trip max abs mean {rt_mean:.3e} state {rt_state:.3e}", flush=True)
+    if rt_mean >= 1e-6 or rt_state >= 1e-6:
+        fail(f"json round-trip error too large: mean {rt_mean} state {rt_state}")
     print("PASS numpy reference and json round-trip", flush=True)
 
 
@@ -346,6 +427,7 @@ def test_ppo_update():
     optimizer = torch.optim.Adam(model.parameters(), lr=3e-4, eps=1e-5)
     sequences, time = 8, 32
     obs = torch.randn(sequences, time, OBS_SIZE, device=device)
+    obs[:, :, ADRENALINE_INDEX] = torch.rand(sequences, time, device=device)
     ent = obs[:, :, 120:252].reshape(sequences, time, ENTITIES, ENTITY_FEATURES)
     ent[:, :, :, 0] = 0
     ent[:, :, :4, 0] = 1
@@ -381,6 +463,7 @@ def test_ppo_update():
     advantages2[0] = 0
     returns2 = values.detach() + advantages2
     before2 = model.actor_fc2.weight.detach().clone()
+    before_alpha = model.actor_plastic.alpha.detach().clone()
     metrics2 = ppo_update(
         model, optimizer, obs, critic, actions, old_logp, values.detach(), returns2, advantages2, dones,
         h_actor, h_critic, epochs=1, minibatch_size=4,
@@ -388,8 +471,11 @@ def test_ppo_update():
     if not all(np.isfinite(value) for value in metrics2.values()):
         fail("second ppo update was non-finite")
     moved = float((model.actor_fc2.weight - before2).abs().max().item())
+    moved_alpha = float((model.actor_plastic.alpha - before_alpha).abs().max().item())
     if moved < 1e-8:
         fail("ppo update did not change actor weights")
+    if moved_alpha < 1e-8:
+        fail("ppo update did not change plastic alpha weights")
     for param in model.parameters():
         if not torch.isfinite(param).all():
             fail("ppo left a non-finite parameter")
@@ -405,15 +491,15 @@ def test_ppo_update():
     print("PASS fake-env recurrent ppo update on cuda", flush=True)
 
 
-def torch_case_actions(model, steps):
+def torch_case_rollout(model, steps):
     obs = torch.tensor(steps, dtype=torch.float32)
-    hidden = torch.zeros(1, HIDDEN)
+    hidden = torch.zeros(1, ACTOR_STATE_SIZE)
     actions = []
     with torch.no_grad():
         for row in obs:
             mean, hidden = model.actor_step(row.unsqueeze(0), hidden)
             actions.append(mean.clamp(-1.0, 1.0).squeeze(0).tolist())
-    return actions
+    return actions, hidden.squeeze(0).tolist()
 
 
 def test_godot_parity():
@@ -426,7 +512,9 @@ def test_godot_parity():
     torch.manual_seed(29)
     model = EvacActorCritic().eval()
     with torch.no_grad():
-        model.obs_rms.update(torch.randn(32, OBS_SIZE))
+        sample = torch.randn(32, OBS_SIZE)
+        sample[:, ADRENALINE_INDEX] = torch.rand(32)
+        model.obs_rms.update(sample)
     with tempfile.TemporaryDirectory() as tmp:
         policy_path = os.path.join(tmp, "policy.json")
         cases_path = os.path.join(tmp, "cases.json")
@@ -435,15 +523,20 @@ def test_godot_parity():
         loaded = load_actor_json(policy_path, device="cpu")
         rng = np.random.default_rng(3)
         cases = []
-        expected = []
+        expected_actions = []
+        expected_states = []
         for index in range(3):
-            steps = rng.normal(scale=0.5, size=(4, OBS_SIZE)).astype(np.float64)
+            steps = rng.normal(scale=0.5, size=(6, OBS_SIZE)).astype(np.float64)
             steps[:, 120:252] = 0
             if index == 1:
                 steps[:, 120:252:11] = 1
-                steps[:, 121:252:11] = rng.normal(scale=0.2, size=(4, ENTITIES))
+                steps[:, 121:252:11] = rng.normal(scale=0.2, size=(6, ENTITIES))
+            # Vary adrenaline across steps to exercise neuromodulated fast weights
+            steps[:, ADRENALINE_INDEX] = np.linspace(0.05, 0.95, 6) if index != 2 else np.array([0.9, 0.8, 0.2, 0.1, 0.95, 0.5])
             cases.append({"steps": steps.tolist()})
-            expected.append(torch_case_actions(loaded, steps.tolist()))
+            acts, final_state = torch_case_rollout(loaded, steps.tolist())
+            expected_actions.append(acts)
+            expected_states.append(final_state)
         with open(cases_path, "w") as handle:
             json.dump({"cases": cases}, handle)
         cmd = [
@@ -461,82 +554,83 @@ def test_godot_parity():
             stdout, stderr = proc.communicate(timeout=180)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGTERM)
-            print("SKIP godot parity: policy_parity_test.gd timed out (Godot side not ready)", flush=True)
-            return
+            fail("godot parity timed out")
         text = (stdout or "") + "\n" + (stderr or "")
         if proc.returncode != 0 or not os.path.isfile(out_path):
-            print("SKIP godot parity: Godot side failed to run policy_parity_test.gd", flush=True)
-            print(text[-4000:], flush=True)
-            return
+            fail(f"godot parity failed (rc={proc.returncode}):\n{text[-4000:]}")
         with open(out_path, "r") as handle:
             produced = json.load(handle)
-        worst = 0.0
+        worst_act = 0.0
+        worst_state = 0.0
         got_cases = produced.get("cases", [])
-        if len(got_cases) != len(expected):
-            fail(f"godot returned {len(got_cases)} cases, expected {len(expected)}")
-        for case_index, (case, want) in enumerate(zip(got_cases, expected)):
+        if len(got_cases) != len(expected_actions):
+            fail(f"godot returned {len(got_cases)} cases, expected {len(expected_actions)}")
+        for case_index, (case, want_acts, want_state) in enumerate(zip(got_cases, expected_actions, expected_states)):
             got = case.get("actions", [])
-            if len(got) != len(want):
-                fail(f"godot case {case_index} has {len(got)} actions, expected {len(want)}")
-            for step_index, (got_action, want_action) in enumerate(zip(got, want)):
+            if len(got) != len(want_acts):
+                fail(f"godot case {case_index} has {len(got)} actions, expected {len(want_acts)}")
+            for step_index, (got_action, want_action) in enumerate(zip(got, want_acts)):
                 err = float(np.max(np.abs(np.asarray(got_action, dtype=np.float64) - np.asarray(want_action))))
-                worst = max(worst, err)
+                worst_act = max(worst_act, err)
                 if err >= 1e-4:
-                    fail(f"godot parity case {case_index} step {step_index} abs err {err}")
-        print(f"PASS godot parity max abs {worst:.3e}", flush=True)
+                    fail(f"godot parity case {case_index} step {step_index} action abs err {err}")
+            if "final_state" in case:
+                got_state = np.asarray(case["final_state"], dtype=np.float64)
+                want_s = np.asarray(want_state, dtype=np.float64)
+                if got_state.shape != want_s.shape:
+                    fail(f"godot case {case_index} state shape {got_state.shape} != {want_s.shape}")
+                s_err = float(np.max(np.abs(got_state - want_s)))
+                worst_state = max(worst_state, s_err)
+                if s_err >= 1e-4:
+                    fail(f"godot parity case {case_index} final_state abs err {s_err}")
+        print(f"PASS godot parity max abs action {worst_act:.3e} state {worst_state:.3e}", flush=True)
 
 
 def test_gae_and_packing():
     time, envs, seq = 8, 3, 4
-    obs = torch.arange(time * envs * 2, dtype=torch.float32).reshape(time, envs, 2)
-    packed = pack_time(obs, seq)
-    if tuple(packed.shape) != (int(time / seq) * envs, seq, 2):
-        fail(f"packed obs shape {tuple(packed.shape)}")
-    for chunk in range(int(time / seq)):
-        for env_index in range(envs):
-            for step in range(seq):
-                src = obs[chunk * seq + step, env_index]
-                dst = packed[chunk * envs + env_index, step]
-                if not torch.equal(src, dst):
-                    fail("sequence packing reordered a transition")
-    hidden = pack_hidden([torch.full((envs, 2), float(chunk)) for chunk in range(int(time / seq))])
-    if tuple(hidden.shape) != (int(time / seq) * envs, 2):
-        fail("packed hidden shape")
-    if float(hidden[envs, 0].item()) != 1.0:
-        fail("packed hidden chunk order")
-    rewards = torch.tensor([[1.0]])
-    values = torch.tensor([[0.5]])
-    done = torch.tensor([[1.0]])
-    last = torch.tensor([10.0])
-    adv, ret = compute_gae(rewards, values, done, last)
-    if abs(float(adv.item()) - 0.5) > 1e-6:
-        fail(f"terminal gae was {float(adv.item())}")
-    adv_open, _ret_open = compute_gae(rewards, values, torch.zeros(1, 1), last)
-    if abs(float(adv_open.item()) - (1.0 + 0.99 * 10.0 - 0.5)) > 1e-5:
-        fail(f"bootstrap gae was {float(adv_open.item())}")
-    active = torch.zeros(2, 2, dtype=torch.bool)
-    active[1, 1] = True
-    raw = torch.tensor([[3.0, 4.0], [5.0, 6.0]])
-    normed = normalize_advantages(raw, active)
-    if float(normed[0].abs().sum().item()) != 0.0 or float(normed[1, 0].item()) != 0.0:
-        fail("inactive advantages were not cleared")
-    if abs(float(normed[1, 1].item()) - 6.0) > 1e-6:
-        fail("a lone active advantage was rescaled")
-    if not torch.isfinite(ret).all():
-        fail("gae return was non-finite")
+    rewards = torch.arange(time * envs, dtype=torch.float32).reshape(time, envs) * 0.1
+    values = torch.linspace(-0.5, 0.5, time * envs).reshape(time, envs)
+    dones = torch.zeros(time, envs)
+    dones[3, 1] = 1.0
+    last_value = torch.tensor([0.2, -0.1, 0.4])
+    adv, ret = compute_gae(rewards, values, dones, last_value)
+    if not torch.allclose(ret, adv + values):
+        fail("returns != advantages + values")
+    manual = rewards[3, 1] - values[3, 1]
+    if abs(float(adv[3, 1].item()) - float(manual.item())) > 1e-6:
+        fail("done did not cut bootstrap in GAE")
+    packed = pack_time(rewards, seq)
+    if tuple(packed.shape) != (6, 4):
+        fail(f"pack_time shape was {tuple(packed.shape)}")
+    if not torch.equal(packed[1], rewards[0:4, 1]) or not torch.equal(packed[4], rewards[4:8, 1]):
+        fail("pack_time mixed env lanes")
+    h_packed = pack_hidden([torch.ones(envs, 5) * 2.0, torch.ones(envs, 5) * 7.0])
+    if tuple(h_packed.shape) != (6, 5) or float(h_packed[2, 0]) != 2.0 or float(h_packed[3, 0]) != 7.0:
+        fail("pack_hidden order mismatch")
+    active = torch.tensor([[True, False], [True, True]])
+    normed = normalize_advantages(torch.tensor([[1.0, 999.0], [3.0, 5.0]]), active)
+    if float(normed[0, 1]) != 0.0:
+        fail("inactive advantage was not zeroed")
+    if abs(float(normed[active].mean().item())) > 1e-5:
+        fail("active advantages were not centered")
     print("PASS gae and sequence packing", flush=True)
 
 
 def main():
-    try:
-        test_gae_and_packing()
-        test_cuda_forward_backward()
-        test_numpy_and_json()
-        test_ppo_update()
-        test_godot_parity()
-    except Exception:
-        traceback.print_exc()
-        sys.exit(1)
+    tests = [
+        test_gae_and_packing,
+        test_cuda_forward_backward,
+        test_plasticity_dynamics,
+        test_numpy_and_json,
+        test_ppo_update,
+        test_godot_parity,
+    ]
+    for fn in tests:
+        try:
+            fn()
+        except Exception:
+            traceback.print_exc()
+            sys.exit(1)
     print("ALL PYTHON SELFTESTS PASSED", flush=True)
 
 

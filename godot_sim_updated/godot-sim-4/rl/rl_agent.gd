@@ -20,6 +20,14 @@ const STAMINA_REGEN_IDLE = 0.16
 const IDLE_SPEED_THRESHOLD = 0.3
 const EXHAUSTED_FACTOR = 0.75
 const EXHAUSTED_RECOVER = 0.35
+const ADRENALINE_BASE = 0.08
+const ADRENALINE_DECAY = 0.18
+const ADRENALINE_RISE_RATE = 1.4
+const ADRENALINE_SPEED_BOOST = 0.18
+const ADRENALINE_STAIR_BOOST = 0.08
+const ADRENALINE_WALK_BOOST = 0.08
+const ADRENALINE_STAMINA_DRAIN_MULT = 0.35
+const ADRENALINE_EXHAUSTED_EXTRA_SLOW = 0.08
 const ACCEL = 3.0
 const DECEL = 5.0
 const RECOVERY_MIN = 2.0
@@ -39,6 +47,7 @@ const HumanoidScript = preload("res://rl/agent_humanoid.gd")
 var requested_movement := Vector2.ZERO
 var sprint_intent := false
 var stamina := 1.0
+var adrenaline := ADRENALINE_BASE
 var sprinting := false
 var exhausted := false
 var walk_speed := NOMINAL_MPS
@@ -204,6 +213,7 @@ func place(position_on_floor: Vector2, y: float, layer: int, mask: int) -> void:
 	requested_movement = Vector2.ZERO
 	sprint_intent = false
 	stamina = 1.0
+	adrenaline = ADRENALINE_BASE
 	sprinting = false
 	exhausted = false
 	wall_contact = false
@@ -238,12 +248,15 @@ func set_heading_from(world_dir: Vector2) -> void:
 func speed_limit() -> float:
 	var base := walk_speed
 	if exhausted:
-		base *= EXHAUSTED_FACTOR
+		base *= EXHAUSTED_FACTOR * (1.0 - ADRENALINE_EXHAUSTED_EXTRA_SLOW * (1.0 - stamina))
 	elif sprinting:
+		var burst := 1.0 + ((ADRENALINE_STAIR_BOOST if ramp != null else ADRENALINE_SPEED_BOOST) * adrenaline if stamina > 0.15 else 0.0)
 		if ramp != null:
-			base = minf(walk_speed * STAIR_SPRINT_MULT, MAX_SPRINT_SPEED)
+			base = minf(walk_speed * STAIR_SPRINT_MULT * burst, MAX_SPRINT_SPEED)
 		else:
-			base = minf(walk_speed * SPRINT_MULT, MAX_SPRINT_SPEED)
+			base = minf(walk_speed * SPRINT_MULT * burst, MAX_SPRINT_SPEED)
+	elif stamina > 0.15:
+		base *= 1.0 + ADRENALINE_WALK_BOOST * adrenaline
 	if ramp != null:
 		base *= STAIR_SPEED
 	return base
@@ -259,10 +272,22 @@ func follow_ground() -> void:
 	global_position.y = floor_y + HALF_HEIGHT
 
 
+func update_adrenaline(delta: float, hazard: float, crowd_pressure: float, stalled: float, contagion: float) -> void:
+	if fallen:
+		var fall_target := clampf(adrenaline + 0.35 * delta, ADRENALINE_BASE, 1.0)
+		adrenaline = fall_target
+		return
+	var drive := 0.55 * clampf(hazard, 0.0, 1.0) + 0.45 * clampf(crowd_pressure, 0.0, 1.0) + 0.35 * clampf(stalled, 0.0, 1.0) + 0.40 * clampf(contagion, 0.0, 1.0)
+	var target := clampf(ADRENALINE_BASE + drive, ADRENALINE_BASE, 1.0)
+	var rate := ADRENALINE_RISE_RATE if target > adrenaline else ADRENALINE_DECAY
+	adrenaline = clampf(adrenaline + (target - adrenaline) * minf(rate * delta, 1.0), 0.0, 1.0)
+
+
 func update_stamina(delta: float) -> void:
 	var spd := current_speed()
 	if sprinting and spd > IDLE_SPEED_THRESHOLD and not fallen:
-		stamina = maxf(stamina - STAMINA_DRAIN * delta, 0.0)
+		var drain := STAMINA_DRAIN * (1.0 + ADRENALINE_STAMINA_DRAIN_MULT * adrenaline)
+		stamina = maxf(stamina - drain * delta, 0.0)
 		if stamina <= 0.0:
 			exhausted = true
 			sprinting = false

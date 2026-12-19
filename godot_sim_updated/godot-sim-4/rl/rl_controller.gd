@@ -18,7 +18,7 @@ const MAX_EXIT_TOKENS = 1
 const SIGN_DISTANCE = 3.0
 const PARTIAL_SIGN_PROB = 0.70
 const RUN_SPEED_REF = 4.0
-const PROPRIO_SIZE = 17
+const PROPRIO_SIZE = 18
 const OBS_SIZE = RAY_COUNT * RAY_CHANNELS + ENTITY_SLOTS * ENTITY_FEATURES + PROPRIO_SIZE
 const CRITIC_SIZE = 16
 const WAYPOINT_CELLS = 8
@@ -108,6 +108,9 @@ var episodes_done := 0
 var successes := 0
 var stumbles := 0
 var finished_stumbles := 0
+var adrenaline_peak := 0.0
+var adrenaline_sum := 0.0
+var adrenaline_ticks := 0
 var finished_active := true
 var last_result := ""
 var last_episode_reward := 0.0
@@ -233,6 +236,7 @@ func enter_dormant() -> void:
 	agent.sprinting = false
 	agent.exhausted = false
 	agent.stamina = 1.0
+	agent.adrenaline = agent.ADRENALINE_BASE
 	agent.velocity = Vector3.ZERO
 	agent.collision_layer = 0
 	agent.collision_mask = 0
@@ -245,6 +249,9 @@ func enter_dormant() -> void:
 	decision_steps = 0
 	max_steps = base_steps
 	stumbles = 0
+	adrenaline_peak = agent.ADRENALINE_BASE
+	adrenaline_sum = 0.0
+	adrenaline_ticks = 0
 	window_contacts = 0
 	window_push = 0.0
 	window_hazard = 0.0
@@ -280,6 +287,9 @@ func init_active_episode(target_floor: int, spawn_pos: Vector2) -> void:
 	episode += 1
 	decision_steps = 0
 	stumbles = 0
+	adrenaline_peak = agent.ADRENALINE_BASE
+	adrenaline_sum = 0.0
+	adrenaline_ticks = 0
 	window_contacts = 0
 	window_push = 0.0
 	window_hazard = 0.0
@@ -410,7 +420,9 @@ func track() -> void:
 			finish("exit")
 		return
 	remember_crowd(pos)
-	window_hazard = maxf(window_hazard, hazard_level(pos, idx))
+	var h_lvl := hazard_level(pos, idx)
+	window_hazard = maxf(window_hazard, h_lvl)
+	update_physiology(pos, h_lvl, get_physics_process_delta_time())
 	if agent.wall_contact:
 		gain("wall", 1.0 / world.action_repeat)
 	if agent.agent_contact:
@@ -610,6 +622,32 @@ func remember_crowd(pos: Vector2) -> void:
 	push = maxf(push, agent.contact_push)
 	window_contacts = maxi(window_contacts, contacts)
 	window_push = maxf(window_push, push)
+
+
+func update_physiology(pos: Vector2, h_lvl: float, delta: float) -> void:
+	var close_agents := 0
+	var contagion := 0.0
+	var y: float = agent.global_position.y
+	var r2 := CROWD_RADIUS * CROWD_RADIUS
+	for other in world.perceivable(self):
+		if other == self or other.dormant or other.retired:
+			continue
+		if absf(other.agent.global_position.y - y) > agent.HALF_HEIGHT * 1.5:
+			continue
+		if other.agent.plane_position().distance_squared_to(pos) <= r2:
+			close_agents += 1
+			var excess: float = maxf(0.0, other.agent.adrenaline - agent.ADRENALINE_BASE)
+			contagion = maxf(contagion, excess)
+	var density := clampf(float(close_agents) / CROWD_SCALE, 0.0, 1.0)
+	var push_p := clampf(float(agent.agent_contacts) * 0.25 + agent.contact_push * 0.2, 0.0, 1.0)
+	var crowd_pressure := clampf(density + push_p, 0.0, 1.0)
+	var stalled := 0.0
+	if agent.requested_movement.length() > 0.25 and (agent.current_speed() < 0.35 * agent.walk_speed or agent.wall_contact):
+		stalled = 1.0
+	agent.update_adrenaline(delta, h_lvl, crowd_pressure, stalled, contagion)
+	adrenaline_peak = maxf(adrenaline_peak, agent.adrenaline)
+	adrenaline_sum += agent.adrenaline
+	adrenaline_ticks += 1
 
 
 func hazard_level(pos: Vector2, idx: int) -> float:
@@ -964,6 +1002,7 @@ func proprio_observation() -> Array:
 		float(prev_action[0]),
 		float(prev_action[1]),
 		float(prev_action[2]),
+		clampf(agent.adrenaline, 0.0, 1.0),
 	]
 
 
@@ -1154,6 +1193,8 @@ func policy_action(policy) -> Array:
 	if policy == null or dormant or retired:
 		return [0.0, 0.0, 0.0]
 	var obs: Array = get_actor_obs()
+	if policy.obs_size > 0 and obs.size() > policy.obs_size:
+		obs = obs.slice(0, policy.obs_size)
 	if policy.is_recurrent():
 		if policy_state.is_empty():
 			policy_state = policy.initial_state()

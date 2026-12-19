@@ -44,7 +44,11 @@ func _initialize() -> void:
 			var res: Dictionary = policy.step(step_obs, state)
 			state = res["state"]
 			actions.append(res["action"])
-		out_cases.append({"actions": actions})
+		var final_state := []
+		final_state.resize(state.size())
+		for si in state.size():
+			final_state[si] = float(state[si])
+		out_cases.append({"actions": actions, "final_state": final_state})
 	var file := FileAccess.open(out_path, FileAccess.WRITE)
 	if file == null:
 		push_error("Could not write output file %s" % out_path)

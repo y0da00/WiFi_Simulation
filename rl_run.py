@@ -328,7 +328,7 @@ def load_policy(path, device):
 
 
 def zeros_hidden(model, batch, device):
-    return torch.zeros(batch, HIDDEN, device=device, dtype=next(model.parameters()).dtype)
+    return model.initial_hidden(batch, device=device, dtype=next(model.parameters()).dtype)[0]
 
 
 def policy_action(model, obs_dict, hidden, device, deterministic):

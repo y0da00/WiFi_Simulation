@@ -8,7 +8,6 @@ const Curriculum = preload("res://rl/curriculum.gd")
 const MlpPolicy = preload("res://rl/mlp_policy.gd")
 const AgentScript = preload("res://rl/rl_agent.gd")
 const ControllerScript = preload("res://rl/rl_controller.gd")
-const ViewerScript = preload("res://rl/rl_viewer.gd")
 const BuildingTransform = preload("res://rl/building_transform.gd")
 const SimLinkScript = preload("res://rl/sim_link.gd")
 const SimWire = preload("res://rl/sim_wire.gd")
@@ -42,8 +41,8 @@ const CHAIN_STAIR_COLOR = Color(1.0, 0.75, 0.2, 0.35)
 const AGENT_COLORS = [Color(0.2, 0.75, 0.25), Color(0.25, 0.55, 0.95), Color(0.95, 0.55, 0.15), Color(0.8, 0.3, 0.85),
 	Color(0.15, 0.8, 0.8), Color(0.9, 0.25, 0.3), Color(0.6, 0.6, 0.2), Color(0.5, 0.35, 0.9)]
 
-enum Driver {POLICY, GUIDE, MANUAL}
-const DRIVER_NAMES = ["trained policy", "guide (shortest path)", "manual (arrow keys, Shift sprints)"]
+enum Driver {POLICY, GUIDE}
+const DRIVER_NAMES = ["trained policy", "guide (shortest path)"]
 
 var args := {}
 var loader
@@ -63,7 +62,6 @@ var episode_steps := DEFAULT_EPISODE_STEPS
 var driver := Driver.GUIDE
 var frame := 0
 var error := ""
-var viewer
 var drill := false
 var drill_live := false
 var drill_complete := false
@@ -111,6 +109,9 @@ func _ready() -> void:
 	drill = flag_enabled("drill")
 	headless = DisplayServer.get_name() == "headless"
 	training = args.has("port") and not args.has("standalone")
+	if not headless and not training and not args.has("sim_link"):
+		back_to_editor()
+		return
 	action_repeat = max(int(args.get("action_repeat", str(sync.action_repeat))), 1)
 	episode_steps = max(int(args.get("episode_steps", str(DEFAULT_EPISODE_STEPS))), 10)
 	stagger = not args.has("stagger") or flag_enabled("stagger")
@@ -123,10 +124,6 @@ func _ready() -> void:
 	if error != "":
 		push_error(error)
 		start_sim_link()
-		if not headless:
-			viewer = ViewerScript.new()
-			add_child(viewer)
-			viewer.show_error(self, error)
 		return
 	load_policy()
 	var count = clamp(int(args.get("agents", str(DEFAULT_AGENTS))), 1, MAX_AGENTS)
@@ -134,11 +131,6 @@ func _ready() -> void:
 	for i in count:
 		spawn_agent(i)
 	start_sim_link()
-	if not headless:
-		viewer = ViewerScript.new()
-		viewer.name = "Viewer"
-		add_child(viewer)
-		viewer.setup(self)
 
 
 func seed_rng() -> void:
@@ -901,9 +893,7 @@ func _physics_process(delta: float) -> void:
 		if stagger and (frame + maxi(c.slot, 0)) % action_repeat != 0:
 			continue
 		var move
-		if driver == Driver.MANUAL and viewer and c == viewer.controller():
-			move = viewer.manual_move()
-		elif driver == Driver.POLICY and policy:
+		if driver == Driver.POLICY and policy:
 			if not policy_fits(c):
 				move = c.guide_action()
 			else:
@@ -945,6 +935,8 @@ func policy_fits(c) -> bool:
 	var produced = produced_obs_size
 	if expected == produced:
 		return true
+	if expected == 269 and produced == 270 and policy.is_recurrent() and not policy.has_plasticity():
+		return true
 	push_warning("Policy %s expects %d observations but agents produce %d; retrain with rl_train.py. Using the guide instead." % [policy.source, expected, produced])
 	policy = null
 	driver = Driver.GUIDE
@@ -976,8 +968,6 @@ func ensure_drill_live() -> void:
 	drill_pairs = {}
 	drill_report_cache = {}
 	drill_serial += 1
-	if viewer and viewer.overlay:
-		viewer.overlay.clear_evac_markers()
 
 
 func restart_drill() -> void:
@@ -1050,8 +1040,6 @@ func pair_key(a, b) -> String:
 
 
 func note_drill_finish(c) -> void:
-	if c.last_result == "exit" and viewer and viewer.overlay:
-		viewer.overlay.add_evac_marker(c.floor_index, c.agent.plane_position())
 	if drill_all_retired():
 		close_drill()
 
@@ -1070,8 +1058,6 @@ func close_drill() -> void:
 	for row in report["per_floor"]:
 		print("[drill]   start floor %d: %d/%d out (%.1f%%), last out %.2fs, floors descended %d" % [row["floor"], row["evacuated"],
 			row["spawned"], row["evacuated_pct"], row["max_time_s"], row["floors_descended"]])
-	if viewer:
-		viewer.on_drill_closed(report)
 
 
 func write_drill_file(report: Dictionary) -> void:
@@ -1150,9 +1136,17 @@ func drill_snapshot() -> Dictionary:
 	for know in knowledge.keys():
 		if not by_knowledge.has(know):
 			by_knowledge[know] = finalize_group(knowledge[know])
+	var adr_peaks := []
+	var adr_means := []
+	for c in controllers:
+		if c.adrenaline_ticks > 0:
+			adr_peaks.append(c.adrenaline_peak)
+			adr_means.append(c.adrenaline_sum / float(c.adrenaline_ticks))
 	return {
 		"drill": true,
 		"runs": 1,
+		"adrenaline_mean": round3(mean_of(adr_means)) if not adr_means.is_empty() else 0.0,
+		"adrenaline_peak_max": round3(max_of(adr_peaks)) if not adr_peaks.is_empty() else 0.0,
 		"ended": ended,
 		"agents": total,
 		"evacuated": exited,
@@ -1273,7 +1267,7 @@ func set_speed(scale: float) -> void:
 func back_to_editor() -> void:
 	set_speed(1.0)
 	get_tree().paused = false
-	get_tree().change_scene_to_file(MAIN_SCENE)
+	get_tree().change_scene_to_file.call_deferred(MAIN_SCENE)
 
 
 func start_sim_link() -> void:

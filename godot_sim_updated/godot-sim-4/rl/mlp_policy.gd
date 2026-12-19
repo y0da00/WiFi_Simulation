@@ -107,6 +107,25 @@ var _actor_layers: Array[PackedLinear] = []
 var _legacy_layers: Array[PackedLinear] = []
 var _legacy_in_v4: Array[Vector4] = []
 
+var plastic_enabled: bool = false
+var plastic_dim: int = 0
+var plastic_h_size: int = 0
+var plastic_h_max: float = 1.0
+var plastic_mod_scale: float = 0.25
+var plastic_adr_index: int = -1
+var plastic_eta: float = 0.0
+var _plastic_in_proj: PackedLinear = null
+var _plastic_out_proj: PackedLinear = null
+var _plastic_base_w: PackedFloat32Array = PackedFloat32Array()
+var _plastic_base_b: PackedFloat32Array = PackedFloat32Array()
+var _plastic_alpha: PackedFloat32Array = PackedFloat32Array()
+var _plastic_mod_w: PackedFloat32Array = PackedFloat32Array()
+var _plastic_mod_b: float = 0.0
+var _plastic_x: PackedFloat32Array = PackedFloat32Array()
+var _plastic_y: PackedFloat32Array = PackedFloat32Array()
+var _plastic_y_v4: Array[Vector4] = []
+var _plastic_h_out_v4: Array[Vector4] = []
+
 
 func clear_state() -> void:
 	native = null
@@ -169,6 +188,24 @@ func clear_state() -> void:
 	_actor_layers.clear()
 	_legacy_layers.clear()
 	_legacy_in_v4.clear()
+	plastic_enabled = false
+	plastic_dim = 0
+	plastic_h_size = 0
+	plastic_h_max = 1.0
+	plastic_mod_scale = 0.25
+	plastic_adr_index = -1
+	plastic_eta = 0.0
+	_plastic_in_proj = null
+	_plastic_out_proj = null
+	_plastic_base_w = PackedFloat32Array()
+	_plastic_base_b = PackedFloat32Array()
+	_plastic_alpha = PackedFloat32Array()
+	_plastic_mod_w = PackedFloat32Array()
+	_plastic_mod_b = 0.0
+	_plastic_x = PackedFloat32Array()
+	_plastic_y = PackedFloat32Array()
+	_plastic_y_v4.clear()
+	_plastic_h_out_v4.clear()
 
 
 func _parse_activation(act_name: String) -> int:
@@ -597,6 +634,30 @@ func load_recurrent(parsed: Dictionary) -> bool:
 	_gru_b_ih_n = _pack_bias(gru_b_ih, hidden_size, h2)
 	_gru_b_hh_n = _pack_bias(gru_b_hh, hidden_size, h2)
 
+	if parsed.has("plastic") and parsed["plastic"] is Dictionary:
+		var pl: Dictionary = parsed["plastic"]
+		plastic_dim = int(pl.get("dim", 32))
+		plastic_h_size = plastic_dim * plastic_dim
+		plastic_h_max = float(pl.get("h_max", 1.0))
+		plastic_mod_scale = float(pl.get("mod_scale", 0.25))
+		plastic_adr_index = int(pl.get("adrenaline_index", obs_size - 1))
+		var eta_raw: float = float(pl.get("eta_raw", 1.5))
+		plastic_eta = 1.0 / (1.0 + exp(-eta_raw))
+		_plastic_in_proj = _build_packed_linear(parse_linear(pl["in_proj"] as Dictionary))
+		_plastic_out_proj = _build_packed_linear(parse_linear(pl["out_proj"] as Dictionary))
+		_plastic_base_w = parse_matrix(pl["base_weight"])["weight"]
+		_plastic_base_b = PackedFloat32Array(pl["base_bias"])
+		_plastic_alpha = parse_matrix(pl["alpha"])["weight"]
+		var mod_d: Dictionary = pl["mod"]
+		_plastic_mod_w = parse_matrix(mod_d["weight"])["weight"]
+		var mod_b_arr: Array = mod_d["bias"]
+		_plastic_mod_b = float(mod_b_arr[0]) if not mod_b_arr.is_empty() else 0.0
+		_plastic_x.resize(plastic_dim)
+		_plastic_y.resize(plastic_dim)
+		_plastic_y_v4.resize((plastic_dim + 3) >> 2)
+		_plastic_h_out_v4.resize(_h_blocks)
+		plastic_enabled = true
+
 	var raw_actor: Array = parsed["actor"]
 	for a_var: Variant in raw_actor:
 		var a_dict: Dictionary = parse_linear(a_var as Dictionary)
@@ -608,7 +669,7 @@ func load_recurrent(parsed: Dictionary) -> bool:
 
 func setup_native(parsed: Dictionary) -> void:
 	native = null
-	if not allow_native or not ClassDB.class_exists(&"EvacPolicyNative"):
+	if plastic_enabled or not allow_native or not ClassDB.class_exists(&"EvacPolicyNative"):
 		return
 	var n: Object = ClassDB.instantiate(&"EvacPolicyNative")
 	if n == null:
@@ -628,10 +689,14 @@ func is_recurrent() -> bool:
 	return recurrent
 
 
+func has_plasticity() -> bool:
+	return plastic_enabled
+
+
 func initial_state() -> PackedFloat32Array:
 	var h := PackedFloat32Array()
 	if recurrent:
-		h.resize(hidden_size)
+		h.resize(hidden_size + (plastic_h_size if plastic_enabled else 0))
 		h.fill(0.0)
 	return h
 
@@ -1006,7 +1071,7 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 
 	var h_blocks: int = _h_blocks
 	var h_v4: Array[Vector4] = _h_v4
-	if state.size() == hidden_size:
+	if state.size() >= hidden_size:
 		_pack_floats_to_v4(state, 0, hidden_size, h_v4, 0)
 	else:
 		for hb_zero in h_blocks:
@@ -1154,13 +1219,98 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 			h_next[base_i + 2] = hn2
 		h_next_v4[full_h] = Vector4(hn0, hn1, hn2, 0.0)
 
+	var next_state: PackedFloat32Array = h_next
 	var act_v4: Array[Vector4] = h_next_v4
+	if plastic_enabled:
+		var d: int = plastic_dim
+		var x_v4: Array[Vector4] = _run_linear_v4(h_next_v4, _plastic_in_proj)
+		var px: PackedFloat32Array = _plastic_x
+		var full_d: int = d >> 2
+		for db in full_d:
+			var xv: Vector4 = x_v4[db]
+			var bi: int = db << 2
+			px[bi] = xv.x
+			px[bi + 1] = xv.y
+			px[bi + 2] = xv.z
+			px[bi + 3] = xv.w
+		var rem_d: int = d & 3
+		if rem_d > 0:
+			var xv: Vector4 = x_v4[full_d]
+			var bi: int = full_d << 2
+			px[bi] = xv.x
+			if rem_d > 1:
+				px[bi + 1] = xv.y
+			if rem_d > 2:
+				px[bi + 2] = xv.z
+
+		var has_hebb: bool = state.size() >= hidden_size + plastic_h_size
+		var bw: PackedFloat32Array = _plastic_base_w
+		var bb: PackedFloat32Array = _plastic_base_b
+		var al: PackedFloat32Array = _plastic_alpha
+		var py: PackedFloat32Array = _plastic_y
+		for i in d:
+			var row_base: int = i * d
+			var st_base: int = hidden_size + row_base
+			var acc: float = bb[i]
+			if has_hebb:
+				for j in d:
+					var idx: int = row_base + j
+					acc += (bw[idx] + al[idx] * state[st_base + j]) * px[j]
+			else:
+				for j in d:
+					acc += bw[row_base + j] * px[j]
+			py[i] = tanh(acc)
+
+		var py_v4: Array[Vector4] = _plastic_y_v4
+		for db in full_d:
+			var bi: int = db << 2
+			py_v4[db] = Vector4(py[bi], py[bi + 1], py[bi + 2], py[bi + 3])
+		if rem_d > 0:
+			var bi: int = full_d << 2
+			py_v4[full_d] = Vector4(
+				py[bi],
+				py[bi + 1] if rem_d > 1 else 0.0,
+				py[bi + 2] if rem_d > 2 else 0.0,
+				0.0
+			)
+
+		var mod_w: PackedFloat32Array = _plastic_mod_w
+		var mod_dot: float = _plastic_mod_b
+		for i in hidden_size:
+			mod_dot += mod_w[i] * h_next[i]
+		var adr: float = clampf(float(obs[plastic_adr_index]), 0.0, 1.0) if plastic_adr_index >= 0 and plastic_adr_index < obs.size() else 0.0
+		mod_dot += mod_w[hidden_size] * adr
+		var m: float = plastic_mod_scale * tanh(mod_dot)
+
+		var eta: float = plastic_eta
+		var h_max: float = plastic_h_max
+		var neg_h_max: float = -h_max
+		next_state = PackedFloat32Array()
+		next_state.resize(hidden_size + plastic_h_size)
+		for i in hidden_size:
+			next_state[i] = h_next[i]
+		for i in d:
+			var yi_m: float = m * py[i]
+			var st_base: int = hidden_size + i * d
+			if has_hebb:
+				for j in d:
+					next_state[st_base + j] = clampf(eta * state[st_base + j] + yi_m * px[j], neg_h_max, h_max)
+			else:
+				for j in d:
+					next_state[st_base + j] = clampf(yi_m * px[j], neg_h_max, h_max)
+
+		var delta_v4: Array[Vector4] = _run_linear_v4(py_v4, _plastic_out_proj)
+		var h_out_v4: Array[Vector4] = _plastic_h_out_v4
+		for hb in h_blocks:
+			h_out_v4[hb] = h_next_v4[hb] + delta_v4[hb]
+		act_v4 = h_out_v4
+
 	var act_dim: int = hidden_size
 	for a_layer: PackedLinear in _actor_layers:
 		act_v4 = _run_linear_v4(act_v4, a_layer)
 		act_dim = a_layer.out_dim
 
-	return {"action": _unpack_clamped_action(act_v4, act_dim), "state": h_next}
+	return {"action": _unpack_clamped_action(act_v4, act_dim), "state": next_state}
 
 
 func step_native(obs: Array, state: PackedFloat32Array) -> Dictionary:

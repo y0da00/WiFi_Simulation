@@ -3,7 +3,12 @@ extends Node3D
 const SimWire = preload("res://rl/sim_wire.gd")
 const AgentScript = preload("res://rl/rl_agent.gd")
 const WorldScript = preload("res://rl/rl_world.gd")
-const Viewer = preload("res://rl/rl_viewer.gd")
+const COLOR_MOVING = Color(0.20, 0.82, 0.34)
+const COLOR_SPRINTING = Color(0.98, 0.86, 0.12)
+const COLOR_EXHAUSTED = Color(0.85, 0.2, 0.55)
+const COLOR_SLOW = Color(0.62, 0.36, 0.95)
+const COLOR_STUMBLED = Color(0.95, 0.42, 0.12)
+const COLOR_EVACUATED = Color(0.25, 0.72, 1.0)
 const HudScript = preload("res://rl/rl_hud.gd")
 const ControlsScript = preload("res://rl/viewer_controls.gd")
 const PRIVATE_COLOR = Color(1.0, 0.55, 0.1, 0.55)
@@ -72,12 +77,12 @@ func setup(m) -> void:
 	add_child(hud)
 	hud.stats_panel.visible = false
 	hud.set_legend([
-		{"label": "walking", "color": Viewer.COLOR_MOVING},
-		{"label": "sprinting", "color": Viewer.COLOR_SPRINTING},
-		{"label": "exhausted", "color": Viewer.COLOR_EXHAUSTED},
-		{"label": "slow", "color": Viewer.COLOR_SLOW},
-		{"label": "stumbled", "color": Viewer.COLOR_STUMBLED},
-		{"label": "evacuated", "color": Viewer.COLOR_EVACUATED},
+		{"label": "walking", "color": COLOR_MOVING},
+		{"label": "sprinting", "color": COLOR_SPRINTING},
+		{"label": "exhausted", "color": COLOR_EXHAUSTED},
+		{"label": "slow", "color": COLOR_SLOW},
+		{"label": "stumbled", "color": COLOR_STUMBLED},
+		{"label": "evacuated", "color": COLOR_EVACUATED},
 		{"label": "exit marker", "color": EXIT_COLOR},
 	])
 	hud.legend_panel.visible = false
@@ -536,16 +541,16 @@ func update_puppet(slot: int, r: PackedFloat32Array) -> void:
 
 func state_color(flags: int) -> Color:
 	if flags & SimWire.FLAG_EVACUATED:
-		return Viewer.COLOR_EVACUATED
+		return COLOR_EVACUATED
 	if flags & SimWire.FLAG_FALLEN:
-		return Viewer.COLOR_STUMBLED
+		return COLOR_STUMBLED
 	if flags & SimWire.FLAG_EXHAUSTED:
-		return Viewer.COLOR_EXHAUSTED
+		return COLOR_EXHAUSTED
 	if flags & SimWire.FLAG_SPRINTING:
-		return Viewer.COLOR_SPRINTING
+		return COLOR_SPRINTING
 	if flags & SimWire.FLAG_SLOW:
-		return Viewer.COLOR_SLOW
-	return Viewer.COLOR_MOVING
+		return COLOR_SLOW
+	return COLOR_MOVING
 
 
 func shown_floors() -> int:
@@ -584,10 +589,10 @@ func _process(delta: float) -> void:
 
 func stamina_color(flags: int) -> Color:
 	if flags & SimWire.FLAG_EXHAUSTED:
-		return Viewer.COLOR_EXHAUSTED
+		return COLOR_EXHAUSTED
 	if flags & SimWire.FLAG_SPRINTING:
-		return Viewer.COLOR_SPRINTING
-	return Viewer.COLOR_MOVING
+		return COLOR_SPRINTING
+	return COLOR_MOVING
 
 
 func build_markers() -> void:

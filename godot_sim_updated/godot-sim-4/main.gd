@@ -431,9 +431,15 @@ func ready_files():
 	return Array(DirAccess.get_files_at(READY_FOLDER)).filter(func(f): return f.ends_with(".json"))
 
 
+func resolve_python() -> String:
+	var rel = "../../.venv-analyze/Scripts/python.exe" if OS.get_name() == "Windows" else "../../.venv-analyze/bin/python3"
+	var venv_py = ProjectSettings.globalize_path("res://").path_join(rel).simplify_path()
+	return venv_py if FileAccess.file_exists(venv_py) else python
+
+
 func make_building_file(path):
 	var script = ProjectSettings.globalize_path("res://").path_join(ANALYZE_SCRIPT)
-	return OS.create_process(python, [script, ProjectSettings.globalize_path(path)])
+	return OS.create_process(resolve_python(), [script, ProjectSettings.globalize_path(path)])
 
 
 func refill_ready():
