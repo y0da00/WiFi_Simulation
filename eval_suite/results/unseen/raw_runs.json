@@ -1,0 +1,1837 @@
+{
+  "metadata": {
+    "generated_utc": "2026-12-25T09:35:06.310596+00:00",
+    "total_wall_time_s": 28.11,
+    "workers": 4,
+    "runs_requested": 12,
+    "runs_valid": 12,
+    "runs_failed": 0,
+    "failures": [],
+    "split": "unseen",
+    "buildings": [
+      "18339",
+      "2143",
+      "6602"
+    ],
+    "scenarios": [
+      "baseline",
+      "blocked_exit",
+      "blocked_exit_signs",
+      "office_fire"
+    ],
+    "seeds": [
+      101
+    ],
+    "agents_per_run": 16,
+    "godot_binary": "/home/anton/.local/bin/godot",
+    "godot_project": "/home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4",
+    "runner": "/home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd",
+    "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+    "model_sha256": "7303be43a70b3a487dd283bf440a93e8805718f727955201522e68722de2f3b5",
+    "command_template": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building <building> --scenario <scenario> --seed <seed> --agents 16 --out <out.json>",
+    "python": "/home/anton/Projects/WiFi_Simulation_exp/.venv/bin/python",
+    "host": "SIGMABEAST987"
+  },
+  "runs": [
+    {
+      "agent_crush_incidents_sum": 2,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "18339",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/18339.json",
+        "drill_mode": true,
+        "floors": 5,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "wall_time_ms": 3757
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 2,
+      "episode_duration_s": 90.017,
+      "escape_rate_pct": 93.75,
+      "escaped_count": 15,
+      "evac_time_mean_s": 25.813,
+      "evac_time_p50_s": 25.883,
+      "evac_time_p90_s": 44.75,
+      "exit_usage": {
+        "0": 5,
+        "1": 10
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 3579,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.514,
+      "inference_min_ms": 0.068,
+      "inference_ms_per_step": 0.0902,
+      "knowledge_counts": {
+        "familiar": 2,
+        "partial": 14,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 3,
+          "knowledge": "familiar",
+          "result": "timeout",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 3,
+          "stumbles": 0,
+          "x": -5.443,
+          "z": -4.987
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 15,
+        "timeout": 1
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 4,
+          "spawned": 4
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "3": {
+          "escape_rate_pct": 66.667,
+          "escaped": 2,
+          "spawned": 3
+        },
+        "4": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "baseline",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 4,
+        "1": 3,
+        "2": 3,
+        "3": 3,
+        "4": 3
+      },
+      "stumble_count": 4,
+      "total_steps": 5402,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 12.437,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 18339 --scenario baseline --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/18339_baseline_s101.json",
+        "log": "results/unseen/logs/18339_baseline_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 2,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "18339",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/18339.json",
+        "drill_mode": true,
+        "floors": 5,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "wall_time_ms": 3731
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 2,
+      "episode_duration_s": 90.017,
+      "escape_rate_pct": 93.75,
+      "escaped_count": 15,
+      "evac_time_mean_s": 25.813,
+      "evac_time_p50_s": 25.883,
+      "evac_time_p90_s": 44.75,
+      "exit_usage": {
+        "0": 5,
+        "1": 10
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 3579,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.519,
+      "inference_min_ms": 0.068,
+      "inference_ms_per_step": 0.0897,
+      "knowledge_counts": {
+        "familiar": 2,
+        "partial": 14,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 3,
+          "knowledge": "familiar",
+          "result": "timeout",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 3,
+          "stumbles": 0,
+          "x": -5.443,
+          "z": -4.987
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 15,
+        "timeout": 1
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 4,
+          "spawned": 4
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "3": {
+          "escape_rate_pct": 66.667,
+          "escaped": 2,
+          "spawned": 3
+        },
+        "4": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "blocked_exit",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          1,
+          0
+        ],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "not_applicable_reason": "no blockable exit: no other exit shares a connected component with any exit, blocking would seal the building",
+        "primary_exit_index": -1,
+        "primary_exit_scores": [
+          -1.0,
+          7.616
+        ]
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 4,
+        "1": 3,
+        "2": 3,
+        "3": 3,
+        "4": 3
+      },
+      "stumble_count": 4,
+      "total_steps": 5402,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 12.901,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 18339 --scenario blocked_exit --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/18339_blocked_exit_s101.json",
+        "log": "results/unseen/logs/18339_blocked_exit_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 5,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 15,
+      "building": "18339",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/18339.json",
+        "drill_mode": true,
+        "floors": 5,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "wall_time_ms": 4107
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 5,
+      "episode_duration_s": 90.017,
+      "escape_rate_pct": 93.75,
+      "escaped_count": 15,
+      "evac_time_mean_s": 26.294,
+      "evac_time_p50_s": 28.717,
+      "evac_time_p90_s": 39.507,
+      "exit_usage": {
+        "0": 5,
+        "1": 10
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 3632,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.862,
+      "inference_min_ms": 0.071,
+      "inference_ms_per_step": 0.0963,
+      "knowledge_counts": {
+        "familiar": 2,
+        "partial": 14,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 3,
+          "knowledge": "familiar",
+          "result": "timeout",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 3,
+          "stumbles": 0,
+          "x": -5.446,
+          "z": -4.994
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 15,
+        "timeout": 1
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 4,
+          "spawned": 4
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "3": {
+          "escape_rate_pct": 66.667,
+          "escaped": 2,
+          "spawned": 3
+        },
+        "4": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "blocked_exit_signs",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          1,
+          0
+        ],
+        "exit_sign_positions": [
+          [
+            -8.919,
+            -2.03,
+            -0.707,
+            0.707,
+            1
+          ],
+          [
+            -1.119,
+            2.62,
+            0.0,
+            1.0,
+            1
+          ],
+          [
+            3.681,
+            2.32,
+            -1.0,
+            0.0,
+            1
+          ],
+          [
+            -4.419,
+            -3.38,
+            -0.753,
+            0.659,
+            1
+          ],
+          [
+            8.331,
+            3.67,
+            -0.848,
+            -0.53,
+            1
+          ]
+        ],
+        "exit_signs_placed": 5,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "not_applicable_reason": "no blockable exit: no other exit shares a connected component with any exit, blocking would seal the building",
+        "primary_exit_index": -1,
+        "primary_exit_scores": [
+          -1.0,
+          7.616
+        ]
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 4,
+        "1": 3,
+        "2": 3,
+        "3": 3,
+        "4": 3
+      },
+      "stumble_count": 4,
+      "total_steps": 5402,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 9.922,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 18339 --scenario blocked_exit_signs --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/18339_blocked_exit_signs_s101.json",
+        "log": "results/unseen/logs/18339_blocked_exit_signs_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 0,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "18339",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/18339.json",
+        "drill_mode": true,
+        "floors": 5,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "wall_time_ms": 4447
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 0,
+      "episode_duration_s": 90.017,
+      "escape_rate_pct": 93.75,
+      "escaped_count": 15,
+      "evac_time_mean_s": 25.094,
+      "evac_time_p50_s": 24.183,
+      "evac_time_p90_s": 42.18,
+      "exit_usage": {
+        "0": 5,
+        "1": 10
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 715,
+      "inference_calls": 3499,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.743,
+      "inference_min_ms": 0.072,
+      "inference_ms_per_step": 0.0997,
+      "knowledge_counts": {
+        "familiar": 2,
+        "partial": 14,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 3,
+          "knowledge": "familiar",
+          "result": "timeout",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 3,
+          "stumbles": 0,
+          "x": -5.412,
+          "z": -4.924
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 15,
+        "timeout": 1
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 4,
+          "spawned": 4
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        },
+        "3": {
+          "escape_rate_pct": 66.667,
+          "escaped": 2,
+          "spawned": 3
+        },
+        "4": {
+          "escape_rate_pct": 100.0,
+          "escaped": 3,
+          "spawned": 3
+        }
+      },
+      "pinned_agents_peak": 0,
+      "scenario": "office_fire",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [
+          [
+            0,
+            -1.869,
+            3.07,
+            1.4
+          ],
+          [
+            4,
+            -2.169,
+            -6.53,
+            1.2
+          ]
+        ],
+        "ground_exit_count": 2,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 729,
+      "spawn_counts_by_floor": {
+        "0": 4,
+        "1": 3,
+        "2": 3,
+        "3": 3,
+        "4": 3
+      },
+      "stumble_count": 1,
+      "total_steps": 5402,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 7.982,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 18339 --scenario office_fire --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/18339_office_fire_s101.json",
+        "log": "results/unseen/logs/18339_office_fire_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 7,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "2143",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/2143.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 3600
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 7,
+      "episode_duration_s": 68.1,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 31.252,
+      "evac_time_p50_s": 33.95,
+      "evac_time_p90_s": 60.083,
+      "exit_usage": {
+        "0": 16
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 3750,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.855,
+      "inference_min_ms": 0.069,
+      "inference_ms_per_step": 0.0875,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 2,
+      "scenario": "baseline",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 1,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 3,
+      "total_steps": 4087,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 8.081,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 2143 --scenario baseline --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/2143_baseline_s101.json",
+        "log": "results/unseen/logs/2143_baseline_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 7,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "2143",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/2143.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 3652
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 7,
+      "episode_duration_s": 68.1,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 31.252,
+      "evac_time_p50_s": 33.95,
+      "evac_time_p90_s": 60.083,
+      "exit_usage": {
+        "0": 16
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 3750,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.361,
+      "inference_min_ms": 0.068,
+      "inference_ms_per_step": 0.0891,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 2,
+      "scenario": "blocked_exit",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          0
+        ],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 1,
+        "not_applicable_reason": "single ground exit: sim keeps at least one exit open",
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 3,
+      "total_steps": 4087,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 7.507,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 2143 --scenario blocked_exit --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/2143_blocked_exit_s101.json",
+        "log": "results/unseen/logs/2143_blocked_exit_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 6,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 16,
+      "building": "2143",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/2143.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 4256
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 6,
+      "episode_duration_s": 66.617,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 34.115,
+      "evac_time_p50_s": 39.308,
+      "evac_time_p90_s": 64.992,
+      "exit_usage": {
+        "0": 16
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 4095,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.645,
+      "inference_min_ms": 0.069,
+      "inference_ms_per_step": 0.0914,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "blocked_exit_signs",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          0
+        ],
+        "exit_sign_positions": [
+          [
+            -1.336,
+            8.219,
+            -0.581,
+            0.814,
+            0
+          ],
+          [
+            2.414,
+            2.669,
+            0.0,
+            1.0,
+            0
+          ],
+          [
+            1.814,
+            -3.931,
+            0.0,
+            1.0,
+            0
+          ],
+          [
+            -1.936,
+            0.269,
+            1.0,
+            0.0,
+            0
+          ],
+          [
+            -5.536,
+            3.869,
+            0.707,
+            -0.707,
+            0
+          ],
+          [
+            5.864,
+            -1.381,
+            -0.857,
+            -0.514,
+            0
+          ]
+        ],
+        "exit_signs_placed": 6,
+        "fire_ignitions": [],
+        "ground_exit_count": 1,
+        "not_applicable_reason": "single ground exit: sim keeps at least one exit open",
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 5,
+      "total_steps": 3998,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 8.54,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 2143 --scenario blocked_exit_signs --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/2143_blocked_exit_signs_s101.json",
+        "log": "results/unseen/logs/2143_blocked_exit_signs_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 8,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 10,
+      "agents_saw_exit_sign": 0,
+      "building": "2143",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/2143.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 4071
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 8,
+      "episode_duration_s": 60.317,
+      "escape_rate_pct": 56.25,
+      "escaped_count": 9,
+      "evac_time_mean_s": 15.863,
+      "evac_time_p50_s": 11.7,
+      "evac_time_p90_s": 32.92,
+      "exit_usage": {
+        "0": 9
+      },
+      "fire_casualties": 7,
+      "fire_cells_peak": 223,
+      "inference_calls": 3618,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.743,
+      "inference_min_ms": 0.071,
+      "inference_ms_per_step": 0.0919,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 9,
+          "start_floor": 1,
+          "stumbles": 0,
+          "x": -1.2,
+          "z": 8.862
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "familiar",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 1,
+          "stumbles": 1,
+          "x": -1.549,
+          "z": 8.662
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 11,
+          "start_floor": 2,
+          "stumbles": 2,
+          "x": -1.68,
+          "z": 9.499
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 12,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": -0.247,
+          "z": 7.192
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 13,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": 0.217,
+          "z": 6.667
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 14,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": -0.001,
+          "z": 6.967
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 15,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": -1.009,
+          "z": 8.303
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 9,
+        "fire": 7
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 60.0,
+          "escaped": 3,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 0.0,
+          "escaped": 0,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "office_fire",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [
+          [
+            0,
+            0.014,
+            12.419,
+            1.4
+          ],
+          [
+            2,
+            9.314,
+            -1.681,
+            1.2
+          ]
+        ],
+        "ground_exit_count": 1,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 229,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 4,
+      "total_steps": 3620,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 8.436,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 2143 --scenario office_fire --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/2143_office_fire_s101.json",
+        "log": "results/unseen/logs/2143_office_fire_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 6,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "6602",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/6602.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 2713
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 6,
+      "episode_duration_s": 55.167,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 22.812,
+      "evac_time_p50_s": 23.5,
+      "evac_time_p90_s": 43.85,
+      "exit_usage": {
+        "0": 13,
+        "1": 3
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 2738,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.442,
+      "inference_min_ms": 0.069,
+      "inference_ms_per_step": 0.0853,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "baseline",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 5,
+      "total_steps": 3311,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 11.044,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 6602 --scenario baseline --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/6602_baseline_s101.json",
+        "log": "results/unseen/logs/6602_baseline_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 6,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 0,
+      "building": "6602",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/6602.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 2804
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 6,
+      "episode_duration_s": 55.167,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 22.812,
+      "evac_time_p50_s": 23.5,
+      "evac_time_p90_s": 43.85,
+      "exit_usage": {
+        "0": 13,
+        "1": 3
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 2738,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.551,
+      "inference_min_ms": 0.069,
+      "inference_ms_per_step": 0.0877,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "blocked_exit",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          0,
+          1
+        ],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "not_applicable_reason": "no blockable exit: no other exit shares a connected component with any exit, blocking would seal the building",
+        "primary_exit_index": -1,
+        "primary_exit_scores": [
+          8.295,
+          -1.0
+        ]
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 5,
+      "total_steps": 3311,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 8.072,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 6602 --scenario blocked_exit --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/6602_blocked_exit_s101.json",
+        "log": "results/unseen/logs/6602_blocked_exit_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 4,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 0,
+      "agents_saw_exit_sign": 16,
+      "building": "6602",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/6602.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 2633
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 4,
+      "episode_duration_s": 53.433,
+      "escape_rate_pct": 100.0,
+      "escaped_count": 16,
+      "evac_time_mean_s": 23.208,
+      "evac_time_p50_s": 22.042,
+      "evac_time_p90_s": 47.55,
+      "exit_usage": {
+        "0": 13,
+        "1": 3
+      },
+      "fire_casualties": 0,
+      "fire_cells_peak": 0,
+      "inference_calls": 2784,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.595,
+      "inference_min_ms": 0.065,
+      "inference_ms_per_step": 0.0805,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 16
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 100.0,
+          "escaped": 5,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "blocked_exit_signs",
+      "scenario_details": {
+        "blockable_exits": [],
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_components": [
+          0,
+          1
+        ],
+        "exit_sign_positions": [
+          [
+            -6.026,
+            -0.314,
+            1.0,
+            0.0,
+            0
+          ],
+          [
+            -2.126,
+            1.936,
+            -0.857,
+            -0.514,
+            0
+          ],
+          [
+            2.824,
+            2.536,
+            -0.848,
+            -0.53,
+            0
+          ],
+          [
+            -9.326,
+            -3.614,
+            1.0,
+            0.0,
+            0
+          ],
+          [
+            6.574,
+            5.836,
+            -0.707,
+            -0.707,
+            0
+          ]
+        ],
+        "exit_signs_placed": 5,
+        "fire_ignitions": [],
+        "ground_exit_count": 2,
+        "not_applicable_reason": "no blockable exit: no other exit shares a connected component with any exit, blocking would seal the building",
+        "primary_exit_index": -1,
+        "primary_exit_scores": [
+          8.295,
+          -1.0
+        ]
+      },
+      "seed": 101,
+      "smoke_cells_peak": 0,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 3,
+      "total_steps": 3207,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 7.134,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 6602 --scenario blocked_exit_signs --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/6602_blocked_exit_signs_s101.json",
+        "log": "results/unseen/logs/6602_blocked_exit_signs_s101.log"
+      }
+    },
+    {
+      "agent_crush_incidents_sum": 8,
+      "agents_discovered_blockage": 0,
+      "agents_exposed_to_smoke": 13,
+      "agents_saw_exit_sign": 0,
+      "building": "6602",
+      "config": {
+        "action_repeat": 8,
+        "building_path": "res://buildings/6602.json",
+        "drill_mode": true,
+        "floors": 3,
+        "godot_version": "4.7.2-stable (official)",
+        "knowledge_weights_familiar_partial_unfamiliar": [
+          0.14,
+          0.85,
+          0.01
+        ],
+        "memory_loss": false,
+        "model_path": "/home/anton/Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json",
+        "multifloor": true,
+        "physics_dt_s": 0.017,
+        "physics_hz": 60,
+        "policy_has_attention": true,
+        "policy_has_plasticity": true,
+        "policy_obs_size": 274,
+        "time_limit_s": 90.0,
+        "usable_floors": [
+          0,
+          1,
+          2
+        ],
+        "wall_time_ms": 2765
+      },
+      "crowd_pressure_events": 0,
+      "crush_incidents": 8,
+      "episode_duration_s": 47.517,
+      "escape_rate_pct": 43.75,
+      "escaped_count": 7,
+      "evac_time_mean_s": 6.336,
+      "evac_time_p50_s": 5.617,
+      "evac_time_p90_s": 10.927,
+      "exit_usage": {
+        "0": 4,
+        "1": 3
+      },
+      "fire_casualties": 9,
+      "fire_cells_peak": 210,
+      "inference_calls": 2575,
+      "inference_fallback_calls": 0,
+      "inference_max_ms": 0.585,
+      "inference_min_ms": 0.068,
+      "inference_ms_per_step": 0.0849,
+      "knowledge_counts": {
+        "familiar": 3,
+        "partial": 13,
+        "unfamiliar": 0
+      },
+      "non_escaped_agents": [
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 6,
+          "start_floor": 1,
+          "stumbles": 0,
+          "x": -4.777,
+          "z": 0.803
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 8,
+          "start_floor": 1,
+          "stumbles": 1,
+          "x": -5.398,
+          "z": 1.016
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "familiar",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 9,
+          "start_floor": 1,
+          "stumbles": 0,
+          "x": -3.078,
+          "z": 1.442
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 10,
+          "start_floor": 1,
+          "stumbles": 3,
+          "x": -3.705,
+          "z": 1.572
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 11,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": -2.902,
+          "z": 1.573
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "familiar",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 12,
+          "start_floor": 2,
+          "stumbles": 2,
+          "x": -3.31,
+          "z": 1.744
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 13,
+          "start_floor": 2,
+          "stumbles": 0,
+          "x": -2.316,
+          "z": 1.817
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "familiar",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 14,
+          "start_floor": 2,
+          "stumbles": 1,
+          "x": -1.136,
+          "z": 1.587
+        },
+        {
+          "discovered_blockage": false,
+          "end_floor": 0,
+          "knowledge": "partial",
+          "result": "fire",
+          "saw_sign": false,
+          "slot": 15,
+          "start_floor": 2,
+          "stumbles": 1,
+          "x": -3.756,
+          "z": 1.475
+        }
+      ],
+      "num_agents": 16,
+      "outcomes": {
+        "exit": 7,
+        "fire": 9
+      },
+      "per_floor_clearance": {
+        "0": {
+          "escape_rate_pct": 100.0,
+          "escaped": 6,
+          "spawned": 6
+        },
+        "1": {
+          "escape_rate_pct": 20.0,
+          "escaped": 1,
+          "spawned": 5
+        },
+        "2": {
+          "escape_rate_pct": 0.0,
+          "escaped": 0,
+          "spawned": 5
+        }
+      },
+      "pinned_agents_peak": 1,
+      "scenario": "office_fire",
+      "scenario_details": {
+        "blocked_exit_applied": false,
+        "blocked_exit_indices": [],
+        "exit_sign_positions": [],
+        "exit_signs_placed": 0,
+        "fire_ignitions": [
+          [
+            0,
+            -4.826,
+            0.286,
+            1.4
+          ],
+          [
+            2,
+            -4.076,
+            4.036,
+            1.2
+          ]
+        ],
+        "ground_exit_count": 2,
+        "primary_exit_index": -1,
+        "primary_exit_scores": []
+      },
+      "seed": 101,
+      "smoke_cells_peak": 219,
+      "spawn_counts_by_floor": {
+        "0": 6,
+        "1": 5,
+        "2": 5
+      },
+      "stumble_count": 10,
+      "total_steps": 2852,
+      "uses_native": true,
+      "run_meta": {
+        "returncode": 0,
+        "wall_time_s": 6.021,
+        "command": "/home/anton/.local/bin/godot --headless --path /home/anton/Projects/WiFi_Simulation_exp/godot_sim_updated/godot-sim-4 -s /home/anton/Projects/WiFi_Simulation_exp/eval_suite/eval_runner.gd -- --building 6602 --scenario office_fire --seed 101 --agents 16 --out /home/anton/Projects/WiFi_Simulation_exp/eval_suite/results/unseen/runs/6602_office_fire_s101.json",
+        "log": "results/unseen/logs/6602_office_fire_s101.log"
+      }
+    }
+  ]
+}

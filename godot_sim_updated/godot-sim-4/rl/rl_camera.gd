@@ -1,6 +1,7 @@
 extends Camera3D
 
 signal left_clicked(screen_pos: Vector2)
+signal left_double_clicked(screen_pos: Vector2)
 
 const ORBIT_SPEED = 0.25
 const PAN_SPEED = 0.0016
@@ -14,6 +15,20 @@ const TOP_DOWN_PITCH = -89.9
 const FLY_SPEED = 4.0
 const FAST_FACTOR = 4.0
 const FOLLOW_SMOOTHING = 8.0
+const FP_LOOK_SENSITIVITY = 0.12
+const FP_PITCH_LIMIT = 80.0
+const FP_SMOOTHING = 14.0
+const FP_SNAP_DISTANCE = 3.0
+const AGENT_HALF_HEIGHT = 0.9
+const BLEND_SECONDS = 0.45
+const EXIT_FP_DISTANCE = 6.0
+const EXIT_FP_PITCH = -28.0
+const FLY_SECONDS = 0.75
+const FRAME_YAW = 30.0
+const FRAME_PITCH = -48.0
+const FRAME_PADDING = 1.08
+const FOLLOW_FLY_DISTANCE = 7.5
+const FOLLOW_FLY_PITCH = -32.0
 
 var pivot := Vector3.ZERO
 var yaw := 30.0
@@ -22,6 +37,15 @@ var distance := 20.0
 var target: Node3D
 var following := true
 var top_down := false
+var first_person := false
+var fp_eye_height := 1.55
+var fp_yaw := 0.0
+var fp_pitch := 0.0
+var fp_eye := Vector3.ZERO
+var fp_has_eye := false
+var blend_from := Transform3D.IDENTITY
+var blend_left := 0.0
+var ws_blocked: Callable
 var orbiting := false
 var panning := false
 var left_down := false
@@ -34,6 +58,12 @@ var input_enabled := true
 var block_ws := false
 var home := {}
 var last_tick := 0
+var left_double := false
+var fly_left := 0.0
+var fly_total := 0.0
+var fly_from := {}
+var fly_to := {}
+var fly_node: Node3D
 
 
 func _ready() -> void:
@@ -60,11 +90,86 @@ func reset_view() -> void:
 
 
 func toggle_top_down() -> bool:
+	cancel_fly()
 	top_down = not top_down
 	return top_down
 
 
+func is_flying() -> bool:
+	return fly_left > 0.0
+
+
+func cancel_fly() -> void:
+	if fly_left > 0.0 and fly_node != null and is_instance_valid(fly_node):
+		target = fly_node
+		following = true
+	fly_left = 0.0
+	fly_node = null
+
+
+func fly_to_view(want_pivot: Vector3, want_yaw: float, want_pitch: float, want_distance: float, seconds := FLY_SECONDS, node: Node3D = null) -> void:
+	if first_person:
+		leave_first_person()
+		blend_left = 0.0
+	top_down = false
+	following = false
+	fly_from = {"pivot": pivot, "yaw": yaw, "pitch": pitch, "distance": distance}
+	fly_to = {"pivot": want_pivot, "yaw": want_yaw, "pitch": clampf(want_pitch, MIN_PITCH, MAX_PITCH), "distance": clampf(want_distance, MIN_DISTANCE, MAX_DISTANCE)}
+	fly_node = node
+	fly_total = maxf(seconds, 0.01)
+	fly_left = fly_total
+
+
+func frame_distance(area: Rect2, height: float) -> float:
+	var radius := 0.5 * Vector3(area.size.x, height, area.size.y).length()
+	var half_fov := deg_to_rad(maxf(fov, 20.0) * 0.5)
+	return clampf(radius / sin(half_fov) * FRAME_PADDING, 8.0, MAX_DISTANCE)
+
+
+func frame_area(area: Rect2, y0: float, y1: float, seconds := FLY_SECONDS) -> void:
+	var c := area.get_center()
+	var want := Vector3(c.x, (y0 + y1) * 0.5, c.y)
+	var dist := frame_distance(area, absf(y1 - y0) + 3.0)
+	home = {"pivot": want, "yaw": FRAME_YAW, "pitch": FRAME_PITCH, "distance": dist}
+	fly_to_view(want, FRAME_YAW, FRAME_PITCH, dist, seconds)
+
+
+func fly_to_follow(node: Node3D, seconds := FLY_SECONDS) -> void:
+	if not is_instance_valid(node):
+		return
+	target = node
+	fly_to_view(node.global_position, yaw, FOLLOW_FLY_PITCH, FOLLOW_FLY_DISTANCE, seconds, node)
+
+
+func smooth_reset_view(seconds := FLY_SECONDS) -> void:
+	if home.is_empty():
+		return
+	fly_to_view(home.pivot, home.yaw, home.pitch, home.distance, seconds)
+
+
+func process_fly(dt: float) -> void:
+	if fly_left <= 0.0:
+		return
+	fly_left = maxf(fly_left - dt, 0.0)
+	var w := clampf(1.0 - fly_left / fly_total, 0.0, 1.0)
+	var e := w * w * (3.0 - 2.0 * w)
+	var to_pivot: Vector3 = fly_to.pivot
+	if fly_node != null and is_instance_valid(fly_node):
+		to_pivot = fly_node.global_position
+	pivot = (fly_from.pivot as Vector3).lerp(to_pivot, e)
+	yaw = float(fly_from.yaw) + wrapf(float(fly_to.yaw) - float(fly_from.yaw), -180.0, 180.0) * e
+	pitch = lerpf(float(fly_from.pitch), float(fly_to.pitch), e)
+	distance = lerpf(float(fly_from.distance), float(fly_to.distance), e)
+	if fly_left <= 0.0:
+		if fly_node != null and is_instance_valid(fly_node):
+			target = fly_node
+			following = true
+		fly_node = null
+
+
 func follow(node: Node3D) -> void:
+	if fly_node != null and fly_node != node:
+		cancel_fly()
 	target = node
 	following = true
 
@@ -90,9 +195,89 @@ func typing() -> bool:
 	return get_viewport().gui_get_focus_owner() != null
 
 
+func fp_eye_target() -> Vector3:
+	return target.global_position + Vector3(0.0, fp_eye_height - AGENT_HALF_HEIGHT, 0.0)
+
+
+func fp_basis() -> Basis:
+	return Basis.from_euler(Vector3(deg_to_rad(fp_pitch), deg_to_rad(fp_yaw), 0.0))
+
+
+func fp_look(relative: Vector2) -> void:
+	fp_yaw = wrapf(fp_yaw - relative.x * FP_LOOK_SENSITIVITY, -180.0, 180.0)
+	fp_pitch = clampf(fp_pitch - relative.y * FP_LOOK_SENSITIVITY, -FP_PITCH_LIMIT, FP_PITCH_LIMIT)
+
+
+func fp_forward() -> Vector2:
+	return Vector2(-sin(deg_to_rad(fp_yaw)), -cos(deg_to_rad(fp_yaw)))
+
+
+func fp_right() -> Vector2:
+	return Vector2(cos(deg_to_rad(fp_yaw)), -sin(deg_to_rad(fp_yaw)))
+
+
+func update_fp_eye(dt: float) -> void:
+	if not is_instance_valid(target):
+		return
+	var want := fp_eye_target()
+	if not fp_has_eye or fp_eye.distance_to(want) > FP_SNAP_DISTANCE:
+		fp_eye = want
+		fp_has_eye = true
+		return
+	fp_eye = fp_eye.lerp(want, 1.0 - exp(-FP_SMOOTHING * dt))
+
+
+func begin_blend() -> void:
+	if is_inside_tree():
+		blend_from = global_transform
+		blend_left = BLEND_SECONDS
+
+
+func enter_first_person(node: Node3D, yaw_deg: float) -> void:
+	cancel_fly()
+	begin_blend()
+	target = node
+	following = true
+	first_person = true
+	top_down = false
+	orbiting = false
+	panning = false
+	left_down = false
+	left_dragging = false
+	fp_yaw = wrapf(yaw_deg, -180.0, 180.0)
+	fp_pitch = 0.0
+	fp_has_eye = false
+
+
+func leave_first_person() -> void:
+	if not first_person:
+		return
+	begin_blend()
+	first_person = false
+	fp_has_eye = false
+	yaw = fp_yaw
+	pitch = EXIT_FP_PITCH
+	distance = EXIT_FP_DISTANCE
+	top_down = false
+	if is_instance_valid(target):
+		pivot = target.global_position
+		following = true
+
+
 func apply_transform() -> void:
-	var b = view_basis()
-	global_transform = Transform3D(b, pivot + b.z * distance)
+	var want := Transform3D.IDENTITY
+	if first_person and is_instance_valid(target):
+		if not fp_has_eye:
+			fp_eye = fp_eye_target()
+			fp_has_eye = true
+		want = Transform3D(fp_basis(), fp_eye)
+	else:
+		var b = view_basis()
+		want = Transform3D(b, pivot + b.z * distance)
+	if blend_left > 0.0:
+		var w := clampf(1.0 - blend_left / BLEND_SECONDS, 0.0, 1.0)
+		want = blend_from.interpolate_with(want, w * w * (3.0 - 2.0 * w))
+	global_transform = want
 
 
 func plane_hit(screen: Vector2, y: float):
@@ -107,6 +292,8 @@ func plane_hit(screen: Vector2, y: float):
 
 
 func pan_world(from_screen: Vector2, to_screen: Vector2) -> void:
+	cancel_fly()
+	blend_left = 0.0
 	apply_transform()
 	var p0 = plane_hit(from_screen, pivot.y)
 	var p1 = plane_hit(to_screen, pivot.y)
@@ -135,9 +322,9 @@ func _process(_delta: float) -> void:
 	if (orbiting or panning) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		orbiting = false
 		panning = false
-	if input_enabled and not typing() and not Input.is_key_pressed(KEY_CTRL):
+	if input_enabled and not first_person and not typing() and not Input.is_key_pressed(KEY_CTRL):
 		var move = Vector3.ZERO
-		if not block_ws:
+		if not block_ws and not (ws_blocked.is_valid() and bool(ws_blocked.call())):
 			if Input.is_physical_key_pressed(KEY_W):
 				move += flat_forward()
 			if Input.is_physical_key_pressed(KEY_S):
@@ -151,11 +338,18 @@ func _process(_delta: float) -> void:
 		if Input.is_physical_key_pressed(KEY_Q):
 			move -= Vector3.UP
 		if move != Vector3.ZERO:
+			cancel_fly()
 			var speed = max(FLY_SPEED, distance * 0.6) * (FAST_FACTOR if Input.is_key_pressed(KEY_SHIFT) else 1.0)
 			pivot += move.normalized() * speed * dt
 			following = false
-	if following and is_instance_valid(target):
+	if fly_left > 0.0:
+		process_fly(dt)
+	elif following and is_instance_valid(target):
 		pivot = pivot.lerp(target.global_position, clamp(FOLLOW_SMOOTHING * dt, 0.0, 1.0))
+	if first_person:
+		update_fp_eye(dt)
+	if blend_left > 0.0:
+		blend_left = maxf(blend_left - dt, 0.0)
 	apply_transform()
 
 
@@ -169,6 +363,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
+				if first_person:
+					left_down = false
+					left_dragging = false
+					return
 				if event.pressed:
 					if orbiting or panning:
 						return
@@ -178,6 +376,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						return
 					left_down = true
 					left_dragging = false
+					left_double = event.double_click
 					left_press_pos = event.position
 					left_last_pos = event.position
 				elif left_down:
@@ -186,8 +385,12 @@ func _unhandled_input(event: InputEvent) -> void:
 					left_dragging = false
 					if not was_drag:
 						left_clicked.emit(event.position)
+						if left_double:
+							left_double_clicked.emit(event.position)
+					left_double = false
 			MOUSE_BUTTON_RIGHT:
 				if event.pressed:
+					cancel_fly()
 					left_down = false
 					left_dragging = false
 					if event.shift_pressed:
@@ -200,10 +403,16 @@ func _unhandled_input(event: InputEvent) -> void:
 					orbiting = false
 					panning = false
 			MOUSE_BUTTON_WHEEL_UP when event.pressed:
+				cancel_fly()
 				distance = clamp(distance * ZOOM_FACTOR, MIN_DISTANCE, MAX_DISTANCE)
 			MOUSE_BUTTON_WHEEL_DOWN when event.pressed:
+				cancel_fly()
 				distance = clamp(distance / ZOOM_FACTOR, MIN_DISTANCE, MAX_DISTANCE)
 	elif event is InputEventMouseMotion:
+		if first_person:
+			if orbiting or Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
+				fp_look(event.relative)
+			return
 		if orbiting:
 			yaw -= event.relative.x * ORBIT_SPEED
 			if not top_down:

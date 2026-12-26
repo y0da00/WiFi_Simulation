@@ -1,0 +1,7 @@
+{
+  "holdout_buildings": [
+    "res://buildings/18339.json",
+    "res://buildings/2143.json",
+    "res://buildings/6602.json"
+  ]
+}

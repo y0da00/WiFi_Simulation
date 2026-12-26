@@ -30,6 +30,8 @@ const STAIR_GUARD = 0.12
 const STAIR_ENTRY_DEPTH = 0.6
 const STAIR_AIM_PAD = -0.15
 const HEADROOM = 2.0
+const OVERHEAD_SLAB_PENALTY = 40.0
+const CEILING_CLEAR_RATIO = 0.35
 const STEP_TOLERANCE = 0.3
 const STAIR_BLOCK_PAD = 0.08
 const CHAIN_GAP = 3.0
@@ -102,13 +104,24 @@ class Floor:
 	var synthetic_exits := []
 	var synthetic_normals := []
 	var blocked_exits := []
+	var blocked_indices := []
+	var blocked_exit_mask := PackedByteArray()
+	var ceiling_solid := PackedByteArray()
+	var nominal_distance := PackedFloat32Array()
+	var nominal_exit := PackedByteArray()
 	var exit_rule := ""
 	var max_distance := 0.0
 	var min_distance := INF
 	var spawn_count := 0
 	var targets := []
 	var blocker_kinds := []
+	var blocker_wall_ids := []
 	var physics_blockers := []
+	var physics_wall_ids := []
+	var solid_polys := []
+	var solid_wall_ids := []
+	var solid_rects := []
+	var breach_cells := PackedInt32Array()
 	var holes := []
 	var stairs_down := []
 	var stairs_up := []
@@ -158,6 +171,12 @@ class Stair:
 	var d_foot := INF
 	var d_base := INF
 	var up := false
+	var ceiling_blocked := false
+
+	func opening_poly() -> PackedVector2Array:
+		var x0 := maxf(0.0, x_head - 0.2)
+		var half := width * 0.5 + 0.08
+		return PackedVector2Array([point(x0, -half), point(run, -half), point(run, half), point(x0, half)])
 
 	func toward(x: float) -> float:
 		return run - x if up else x
@@ -310,6 +329,9 @@ var base_raw := {}
 var base_free := {}
 var object_cells := {}
 var object_msec := 0
+var wall_raw := {}
+var breached_walls := {}
+var breach_msec := 0
 
 
 func build(loader, mode := -1) -> void:
@@ -325,6 +347,8 @@ func build(loader, mode := -1) -> void:
 	base_raw = {}
 	base_free = {}
 	object_cells = {}
+	wall_raw = {}
+	breached_walls = {}
 	connection_segments = {}
 	connection_notes = []
 	segments = parse_segments(loader)
@@ -757,8 +781,14 @@ func chain_candidates(lo: int, hi: int, levels: Array, probe: Array, lo_allowed:
 		var s = make_stair(c[0], c[1], c[2], lo, hi, levels, "chain")
 		s.segments = c[3]
 		if connection_ok(s, probe[lo], probe[hi], lo_allowed, hi_comp) and box_clear(s, probe[lo], probe[hi], false):
-			result.append(s)
-	return result
+			var ratio := stair_overhead_ratio(s, probe[lo], probe[hi])
+			s.ceiling_blocked = ratio > CEILING_CLEAR_RATIO
+			result.append([ratio, s])
+	result.sort_custom(func(a, b): return a[0] < b[0])
+	var ordered = []
+	for entry in result:
+		ordered.append(entry[1])
+	return ordered
 
 
 func extend_chain(path: Array, target: float, chains: Array) -> void:
@@ -1011,6 +1041,9 @@ func synthetic_cost(fl: Floor, fh: Floor, a: Vector2, b: Vector2, d: Vector2, ru
 	var lo_door: PackedInt32Array = fl.door_of
 	var hi_door: PackedInt32Array = fh.door_of
 	var lo_in: PackedByteArray = fl.in_floor
+	var hi_in: PackedByteArray = fh.in_floor
+	var lo_ceil: PackedByteArray = fl.ceiling_solid
+	var has_ceil: bool = lo_ceil.size() == width * height
 	var lo_comp: PackedInt32Array = fl.component
 	var hi_comp: PackedInt32Array = fh.component
 	var ox: float = origin.x
@@ -1043,6 +1076,8 @@ func synthetic_cost(fl: Floor, fh: Floor, a: Vector2, b: Vector2, d: Vector2, ru
 				cost += 1.0
 			if hi_comp[idx] >= 0:
 				cost += 1.0
+			if x >= run * 0.35 and (hi_in[idx] == 1 or (has_ceil and lo_ceil[idx] == 1)):
+				cost += OVERHEAD_SLAB_PENALTY
 			if cost >= limit:
 				return INF
 	return cost
@@ -1259,6 +1294,37 @@ func route_waypoint(floor_index: int, p: Vector2, stair, cells: int) -> Vector2:
 	return waypoint(f, p, cells)
 
 
+func nominal_waypoint(floor_index: int, p: Vector2, stair, cells: int) -> Vector2:
+	if stair != null:
+		return stair.dst_point()
+	var f = floors[floor_index]
+	if f.nominal_distance.size() != width * height:
+		return route_waypoint(floor_index, p, stair, cells)
+	if multifloor and floor_index != ground:
+		return route_waypoint(floor_index, p, stair, cells)
+	return waypoint_with(f, f.nominal_distance, f.nominal_exit, p, cells)
+
+
+func stair_overhead_ratio(s: Stair, fl: Floor, fh: Floor) -> float:
+	var x0 := maxf(0.0, s.x_head - 0.15)
+	var x1 := maxf(x0 + 0.1, s.run - 0.15)
+	var steps: int = max(int(ceil((x1 - x0) / CELL)), 2)
+	var total := 0
+	var blocked := 0
+	var has_ceil := fl.ceiling_solid.size() == width * height
+	var half := s.width * 0.35
+	for i in steps + 1:
+		var x := lerpf(x0, x1, float(i) / float(steps))
+		for lane in [-half, 0.0, half]:
+			var idx: int = cell_at(s.point(x, lane))
+			if idx < 0:
+				continue
+			total += 1
+			if fh.in_floor[idx] == 1 or (has_ceil and fl.ceiling_solid[idx] == 1):
+				blocked += 1
+	return float(blocked) / float(total) if total > 0 else 0.0
+
+
 func nearest_target(f: Floor, p: Vector2) -> Vector2:
 	var best = p
 	var best_distance = INF
@@ -1280,20 +1346,25 @@ func linked_blockers(f: Floor) -> Array:
 	var touching = stairs_touching(f.index)
 	var result = []
 	var kinds = []
+	var ids = []
 	for i in f.blockers.size():
 		if f.blocker_kinds[i] == "shaft" and overlaps_stair(f.blockers[i], touching):
 			continue
 		result.append(f.blockers[i])
 		kinds.append(f.blocker_kinds[i])
+		ids.append(f.blocker_wall_ids[i] if i < f.blocker_wall_ids.size() else -1)
 	for hole in f.holes:
 		for part in clip_hole(hole, touching):
 			result.append(part)
 			kinds.append("hole")
+			ids.append(-1)
 	for s in touching:
 		for guard in stair_guards(s, f.index):
 			result.append(guard)
 			kinds.append("guard")
+			ids.append(-1)
 	f.blocker_kinds = kinds
+	f.blocker_wall_ids = ids
 	return result
 
 
@@ -1450,24 +1521,51 @@ func start_cell(f: Floor, p: Vector2) -> int:
 	return best
 
 
-func waypoint(f: Floor, p: Vector2, cells: int) -> Vector2:
-	var idx = start_cell(f, p)
+func downhill_field(dist: PackedFloat32Array, idx: int) -> int:
+	var best = idx
+	var best_distance = dist[idx]
+	for n in neighbors(idx):
+		if dist[n] < best_distance:
+			best = n
+			best_distance = dist[n]
+	return best
+
+
+func start_cell_field(dist: PackedFloat32Array, p: Vector2) -> int:
+	var idx = cell_at(p)
+	if idx < 0:
+		return -1
+	if dist[idx] < INF:
+		return idx
+	var best = -1
+	for n in neighbors(idx):
+		if dist[n] < INF and (best < 0 or dist[n] < dist[best]):
+			best = n
+	return best
+
+
+func waypoint_with(f: Floor, dist: PackedFloat32Array, exit_arr: PackedByteArray, p: Vector2, cells: int) -> Vector2:
+	var idx = start_cell_field(dist, p)
 	if idx < 0:
 		return p
-	if f.exit[idx] == 1:
+	if exit_arr[idx] == 1:
 		return center(idx)
-	var best = downhill(f, idx)
+	var best = downhill_field(dist, idx)
 	var current = idx
 	for i in cells:
-		if f.exit[current] == 1:
+		if exit_arr[current] == 1:
 			break
-		var next = downhill(f, current)
+		var next = downhill_field(dist, current)
 		if next == current:
 			break
 		current = next
 		if line_clear(f, p, center(current)):
 			best = current
 	return center(best)
+
+
+func waypoint(f: Floor, p: Vector2, cells: int) -> Vector2:
+	return waypoint_with(f, f.distance, f.exit, p, cells)
 
 
 func line_clear(f: Floor, a: Vector2, b: Vector2) -> bool:
@@ -1583,12 +1681,11 @@ func build_floor(loader, i: int, linked := false) -> Floor:
 	f.index = i
 	f.y = loader.levels[i]
 	var n = width * height
-	for arr in [f.in_floor, f.raw, f.free, f.exit]:
+	for arr in [f.in_floor, f.raw, f.free, f.exit, f.ceiling_solid, f.blocked_exit_mask, f.nominal_exit]:
 		arr.resize(n)
-	f.in_floor.fill(0)
-	f.raw.fill(0)
-	f.free.fill(0)
-	f.exit.fill(0)
+		arr.fill(0)
+	f.nominal_distance.resize(n)
+	f.nominal_distance.fill(INF)
 	f.door_of.resize(n)
 	f.door_of.fill(-1)
 	f.room_of.resize(n)
@@ -1598,15 +1695,27 @@ func build_floor(loader, i: int, linked := false) -> Floor:
 	mark_floor_area(loader, f)
 	collect_blockers(loader, f, linked)
 	var solid = f.blockers
+	var solid_ids = f.blocker_wall_ids
 	if linked:
 		f.blockers = linked_blockers(f)
 		solid = f.blockers.duplicate()
+		solid_ids = f.blocker_wall_ids.duplicate()
 		for s in stairs_touching(i):
 			if s.hi == i:
+				var opening: PackedVector2Array = s.opening_poly()
 				solid.append(s.box())
+				solid_ids.append(-1)
+				for idx in cells_in_polygon(opening):
+					f.in_floor[idx] = 0
 			else:
 				solid.append(quad(s, 0.0, s.x_head, -s.width * 0.5, s.width * 0.5))
+				solid_ids.append(-1)
+				for idx in cells_in_polygon(s.opening_poly()):
+					f.ceiling_solid[idx] = 0
 	f.physics_blockers = f.blockers.duplicate()
+	f.physics_wall_ids = f.blocker_wall_ids.duplicate()
+	f.solid_polys = solid.duplicate()
+	f.solid_wall_ids = solid_ids.duplicate()
 	for poly in solid:
 		for idx in cells_in_polygon(poly):
 			f.raw[idx] = 1
@@ -1684,6 +1793,7 @@ func mark_floor_area(loader, f: Floor) -> void:
 		f.in_floor = cached[0].duplicate()
 		for hole in cached[1]:
 			f.holes.append(hole)
+		f.ceiling_solid = cached[2].duplicate()
 		return
 	for piece in loader.pieces("floors"):
 		if loader.level_of(piece[1] + piece[2]) != f.index:
@@ -1695,7 +1805,15 @@ func mark_floor_area(loader, f: Floor) -> void:
 				f.holes.append(plan(h))
 		for idx in cells_in_polygon(plan(piece[0]), holes):
 			f.in_floor[idx] = 1
-	area_cache[f.index] = [f.in_floor.duplicate(), f.holes.duplicate()]
+	for piece in loader.pieces("ceilings"):
+		if loader.level_of(piece[1]) != f.index:
+			continue
+		var choles = []
+		for h in piece[3]:
+			choles.append(plan(h))
+		for idx in cells_in_polygon(plan(piece[0]), choles):
+			f.ceiling_solid[idx] = 1
+	area_cache[f.index] = [f.in_floor.duplicate(), f.holes.duplicate(), f.ceiling_solid.duplicate()]
 
 
 func overlaps_body(f: Floor, y0: float, y1: float, reach_below := 0.0) -> bool:
@@ -1704,20 +1822,26 @@ func overlaps_body(f: Floor, y0: float, y1: float, reach_below := 0.0) -> bool:
 
 func collect_blockers(loader, f: Floor, linked: bool) -> void:
 	for kind in WALL_KINDS:
+		var wall_index = 0
 		for piece in loader.pieces(kind):
+			var wall_id = wall_index if kind == "walls" else -1
+			wall_index += 1
 			if overlaps_body(f, piece[1], piece[1] + piece[2]) and piece[0].size() >= 3:
 				f.blockers.append(plan(piece[0]))
 				f.blocker_kinds.append("wall")
+				f.blocker_wall_ids.append(wall_id)
 	for kind in SHAFT_KINDS:
 		for piece in loader.pieces(kind):
 			if overlaps_body(f, piece[1], piece[1] + piece[2], BODY_LOW + STAIR_REACH_BELOW) and piece[0].size() >= 3:
 				f.blockers.append(grow(plan(piece[0]), STAIR_MARGIN))
 				f.blocker_kinds.append("shaft")
+				f.blocker_wall_ids.append(-1)
 	if not linked:
 		for stair in loader.pieces("stairs"):
 			if overlaps_body(f, stair["z0"], stair["z1"], BODY_LOW + STAIR_REACH_BELOW) and stair["outline"].size() >= 3:
 				f.blockers.append(grow(plan(stair["outline"]), STAIR_MARGIN))
 				f.blocker_kinds.append("stair")
+				f.blocker_wall_ids.append(-1)
 		return
 	for seg in segments:
 		if connection_segments.has(seg.id):
@@ -1725,9 +1849,14 @@ func collect_blockers(loader, f: Floor, linked: bool) -> void:
 		for poly in segment_blocks(seg, f.y):
 			f.blockers.append(poly)
 			f.blocker_kinds.append("stair")
+			f.blocker_wall_ids.append(-1)
 
 
 func mark_clearance(f: Floor) -> void:
+	f.free = clearance_of(f.raw, f.in_floor)
+
+
+func clearance_of(raw: PackedByteArray, in_floor: PackedByteArray) -> PackedByteArray:
 	var reach = int(ceil(CLEARANCE / CELL))
 	var ox = PackedInt32Array()
 	var oy = PackedInt32Array()
@@ -1743,7 +1872,6 @@ func mark_clearance(f: Floor) -> void:
 	var near = PackedByteArray()
 	near.resize(n)
 	near.fill(0)
-	var raw: PackedByteArray = f.raw
 	for idx in n:
 		if raw[idx] == 0:
 			continue
@@ -1754,12 +1882,11 @@ func mark_clearance(f: Floor) -> void:
 			var ny: int = y + oy[k]
 			if nx >= 0 and ny >= 0 and nx < w and ny < h:
 				near[ny * w + nx] = 1
-	var in_floor: PackedByteArray = f.in_floor
 	var free = PackedByteArray()
 	free.resize(n)
 	for idx in n:
 		free[idx] = 1 if in_floor[idx] == 1 and near[idx] == 0 else 0
-	f.free = free
+	return free
 
 
 func door_normal(poly: PackedVector2Array) -> Vector2:
@@ -2169,14 +2296,79 @@ func exit_component(f: Floor, cells: PackedInt32Array) -> int:
 	return best
 
 
+func apply_blocked_indices(indices: Array) -> Dictionary:
+	if floors.is_empty():
+		return {"ok": false, "blocked": []}
+	var g = floors[ground]
+	var n = g.all_exits.size()
+	var clean = []
+	for raw in indices:
+		var idx := int(raw)
+		if idx >= 0 and idx < n and not idx in clean:
+			clean.append(idx)
+	if n > 1 and clean.size() >= n:
+		clean.pop_back()
+	if n <= 1:
+		clean.clear()
+	clean.sort()
+	g.blocked_indices = clean
+	g.blocked_exits = []
+	g.blocked_exit_mask.fill(0)
+	var open_exits = []
+	var open_cells = []
+	for i in n:
+		if i in clean:
+			g.blocked_exits.append(g.all_exits[i])
+			for cell_idx in g.all_exit_cells[i]:
+				g.blocked_exit_mask[cell_idx] = 1
+		else:
+			open_exits.append(g.all_exits[i])
+			open_cells.append(g.all_exit_cells[i])
+	g.exits = open_exits
+	g.exit_cells = open_cells
+	solve_nominal_ground()
+	solve_distances()
+	return {"ok": true, "blocked": g.blocked_indices.duplicate(), "open": g.exits.size(), "total": n}
+
+
+func toggle_exit_blocked(exit_index: int) -> Dictionary:
+	if floors.is_empty():
+		return {"ok": false, "blocked": []}
+	var g = floors[ground]
+	var next = g.blocked_indices.duplicate()
+	if exit_index in next:
+		next.erase(exit_index)
+	else:
+		if g.all_exits.size() <= 1 or next.size() + 1 >= g.all_exits.size():
+			return {"ok": false, "blocked": g.blocked_indices.duplicate(), "reason": "At least one exit must remain open"}
+		next.append(exit_index)
+	return apply_blocked_indices(next)
+
+
+func solve_nominal_ground() -> void:
+	if floors.is_empty():
+		return
+	var g = floors[ground]
+	var saved_exit: PackedByteArray = g.exit.duplicate()
+	var saved_dist: PackedFloat32Array = g.distance.duplicate()
+	g.exit.fill(0)
+	g.nominal_exit.fill(0)
+	for cells in g.all_exit_cells:
+		for idx in cells:
+			g.exit[idx] = 1
+			g.nominal_exit[idx] = 1
+	compute_distance(g, {})
+	g.nominal_distance = g.distance.duplicate()
+	g.exit = saved_exit
+	g.distance = saved_dist
+
+
 func roll_blocked_exits(rng: RandomNumberGenerator, enabled: bool) -> void:
 	if floors.is_empty():
 		return
 	var g = floors[ground]
-	g.exits = g.all_exits.duplicate()
-	g.exit_cells = g.all_exit_cells.duplicate()
-	g.blocked_exits = []
-	var n = g.exits.size()
+	var n = g.all_exits.size()
+	var blocked = []
 	if enabled and n > 1:
 		var groups = {}
 		for i in n:
@@ -2202,18 +2394,8 @@ func roll_blocked_exits(rng: RandomNumberGenerator, enabled: bool) -> void:
 				blockable[i] = blockable[j]
 				blockable[j] = t
 			var k = rng.randi_range(1, blockable.size())
-			var blocked = blockable.slice(0, k)
-			var open_exits = []
-			var open_cells = []
-			for i in n:
-				if i in blocked:
-					g.blocked_exits.append(g.all_exits[i])
-				else:
-					open_exits.append(g.all_exits[i])
-					open_cells.append(g.all_exit_cells[i])
-			g.exits = open_exits
-			g.exit_cells = open_cells
-	solve_distances()
+			blocked = blockable.slice(0, k)
+	apply_blocked_indices(blocked)
 
 
 func solve_distances() -> void:
@@ -2465,6 +2647,8 @@ func set_objects(objects: Array) -> Dictionary:
 	var started = Time.get_ticks_msec()
 	var wanted = {}
 	for o in objects:
+		if str(o.get("kind", "box")) == "exit_sign":
+			continue
 		var poly = object_polygon(o.pos, o.size, o.rot)
 		var cells = cells_in_polygon(poly)
 		cells.append_array(cells_on_outline(poly))
@@ -2550,3 +2734,129 @@ func refresh_distances(changed: Array) -> void:
 
 func object_blocked(f: Floor, idx: int) -> bool:
 	return idx >= 0 and not f.object_block.is_empty() and f.object_block[idx] == 1
+
+
+func wall_poly_cells(poly: PackedVector2Array) -> PackedInt32Array:
+	var cells = cells_in_polygon(poly)
+	cells.append_array(cells_on_outline(poly))
+	return cells
+
+
+func solid_rect(f: Floor, i: int) -> Rect2:
+	if f.solid_rects.size() != f.solid_polys.size():
+		f.solid_rects = []
+		for poly in f.solid_polys:
+			f.solid_rects.append(bounds(poly) if poly.size() > 0 else Rect2())
+	return f.solid_rects[i]
+
+
+func floor_has_wall(f: Floor, ids: Dictionary) -> bool:
+	for id in f.solid_wall_ids:
+		if ids.has(id):
+			return true
+	return false
+
+
+func structural_raw(f: Floor) -> PackedByteArray:
+	if not wall_raw.has(f.index):
+		wall_raw[f.index] = (base_raw[f.index] if base_raw.has(f.index) else f.raw).duplicate()
+	var raw: PackedByteArray = wall_raw[f.index].duplicate()
+	var opened = PackedInt32Array()
+	var keep = {}
+	var cut_cells = []
+	for i in f.solid_polys.size():
+		if not breached_walls.has(f.solid_wall_ids[i]):
+			continue
+		var poly: PackedVector2Array = f.solid_polys[i]
+		if poly.size() < 3:
+			continue
+		var reach = solid_rect(f, i).grow(CELL * 2.0)
+		for j in f.solid_polys.size():
+			if breached_walls.has(f.solid_wall_ids[j]) or f.solid_polys[j].size() < 3 or not solid_rect(f, j).intersects(reach):
+				continue
+			for idx in wall_poly_cells(f.solid_polys[j]):
+				keep[idx] = true
+		cut_cells.append(wall_poly_cells(poly))
+	for cells in cut_cells:
+		for idx in cells:
+			if keep.has(idx) or raw[idx] == 0:
+				continue
+			raw[idx] = 0
+			opened.append(idx)
+	f.breach_cells = opened
+	return raw
+
+
+func apply_wall_breaches(f: Floor) -> void:
+	var raw = structural_raw(f)
+	var free = clearance_of(raw, f.in_floor)
+	if base_raw.has(f.index):
+		base_raw[f.index] = raw
+		base_free[f.index] = free
+		apply_object_cells(f, object_cells.get(f.index, PackedInt32Array()))
+	else:
+		f.raw = raw
+		f.free = free
+	label_components(f)
+
+
+func set_breached_walls(ids: Array) -> Dictionary:
+	var started = Time.get_ticks_msec()
+	var want = {}
+	for v in ids:
+		if int(v) >= 0:
+			want[int(v)] = true
+	var flipped = {}
+	for id in want:
+		if not breached_walls.has(id):
+			flipped[id] = true
+	for id in breached_walls:
+		if not want.has(id):
+			flipped[id] = true
+	breached_walls = want
+	var changed = []
+	for f in floors:
+		if floor_has_wall(f, flipped):
+			apply_wall_breaches(f)
+			changed.append(f.index)
+	if not changed.is_empty():
+		refresh_distances(changed)
+		if changed.has(ground) and floors[ground].nominal_distance.size() == width * height:
+			solve_nominal_ground()
+	breach_msec = Time.get_ticks_msec() - started
+	var opened = 0
+	for f in floors:
+		if f.index in changed:
+			opened += f.breach_cells.size()
+	return {"changed": changed, "breached": breached_wall_list(), "opened_cells": opened, "msec": breach_msec}
+
+
+func breach_wall(id: int) -> Dictionary:
+	var ids = breached_wall_list()
+	if not id in ids:
+		ids.append(id)
+	return set_breached_walls(ids)
+
+
+func restore_wall(id: int) -> Dictionary:
+	var ids = breached_wall_list()
+	ids.erase(id)
+	return set_breached_walls(ids)
+
+
+func restore_all_walls() -> Dictionary:
+	return set_breached_walls([])
+
+
+func breached_wall_list() -> Array:
+	var ids = breached_walls.keys()
+	ids.sort()
+	return ids
+
+
+func wall_floors(id: int) -> Array:
+	var out = []
+	for f in floors:
+		if id in f.solid_wall_ids:
+			out.append(f.index)
+	return out

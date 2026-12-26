@@ -26,6 +26,8 @@ func setup(owner_host, cam, hud_node, start_auto_floor := true) -> void:
 	auto_floor = start_auto_floor
 	if camera != null and camera.has_signal("left_clicked"):
 		camera.left_clicked.connect(on_left_click)
+	if camera != null and camera.has_signal("left_double_clicked"):
+		camera.left_double_clicked.connect(on_left_double_click)
 	if hud != null:
 		hud.floor_up_pressed.connect(on_floor_up)
 		hud.floor_down_pressed.connect(on_floor_down)
@@ -42,6 +44,13 @@ func on_left_click(screen: Vector2) -> void:
 			host.place_agent_at(screen)
 	elif host.has_method("select_agent_at"):
 		host.select_agent_at(screen)
+
+
+func on_left_double_click(screen: Vector2) -> void:
+	if not enabled or host == null or placing:
+		return
+	if host.has_method("fly_to_agent_at"):
+		host.fly_to_agent_at(screen)
 
 
 func floor_count() -> int:
@@ -114,6 +123,14 @@ func enable_auto_floor() -> void:
 		hud.show_toast("Floor follows the agent")
 
 
+func set_placing(on: bool) -> void:
+	placing = on
+	if hud != null:
+		hud.show_toast("Placement mode on: left click on floor %d" % (shown_floor + 1) if placing else "Placement mode off")
+		if hud.has_method("set_toggle_state"):
+			hud.set_toggle_state("place_agent", placing)
+
+
 func typing() -> bool:
 	var vp = get_viewport()
 	return vp != null and vp.gui_get_focus_owner() != null
@@ -170,9 +187,7 @@ func handle_input(event: InputEvent) -> bool:
 					host.add_agents_all_floors()
 					return true
 			elif not host.has_method("can_place_agent") or bool(host.can_place_agent()):
-				placing = not placing
-				if hud != null:
-					hud.show_toast("Placement mode on: left click on floor %d" % (shown_floor + 1) if placing else "Placement mode off")
+				set_placing(not placing)
 				return true
 		KEY_DELETE:
 			if host.has_method("remove_selected_agent"):
@@ -237,11 +252,13 @@ func handle_input(event: InputEvent) -> bool:
 			if host.has_method("reset_camera_view"):
 				host.reset_camera_view()
 				return true
+		KEY_HOME:
+			if host.has_method("frame_building"):
+				host.frame_building()
+				return true
 		KEY_ESCAPE:
 			if placing:
-				placing = false
-				if hud != null:
-					hud.show_toast("Placement mode off")
+				set_placing(false)
 				return true
 			if host.has_method("on_escape"):
 				host.on_escape()

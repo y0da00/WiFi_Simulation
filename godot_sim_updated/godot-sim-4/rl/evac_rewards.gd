@@ -4,13 +4,24 @@ const WEIGHTS = {
 	"progress": 1.0,
 	"time": -0.01,
 	"sprint": -0.02,
+	"sprint_waste": -0.04,
+	"sprint_smart": 0.015,
+	"pinned": -0.25,
+	"fire_damage": -1.5,
+	"fire_proximity": -0.08,
+	"smoke_exposure": -0.04,
 	"wall": -0.05,
 	"agent_contact": -0.03,
 	"idle": -0.05,
 	"cell_revisit": -0.02,
+	"novel_cell": 0.015,
+	"cycle": -0.15,
+	"turn_jerk": -0.03,
 	"door_repeat": -1.0,
 	"room_revisit": -0.5,
 	"dead_end_room": -0.75,
+	"room_novelty_bonus": 0.25,
+	"dead_end_linger_pen": -0.04,
 	"stumble": -1.0,
 	"floor_down": 2.0,
 	"exit": 10.0,
@@ -18,7 +29,7 @@ const WEIGHTS = {
 	"off_floor": -10.0,
 }
 
-const EVENT_TERMS = ["floor_down", "door_repeat", "room_revisit", "dead_end_room", "stumble", "exit", "timeout", "off_floor"]
+const EVENT_TERMS = ["floor_down", "door_repeat", "room_revisit", "dead_end_room", "cycle", "stumble", "pinned", "fire_damage", "exit", "timeout", "off_floor"]
 
 var episode_terms := {}
 var episode_counts := {}

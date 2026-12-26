@@ -6,6 +6,7 @@ const MAX_SESSIONS = 6
 const MAX_AGENTS = 64
 const DEFAULT_AGENTS = 12
 const MAX_OBJECTS = 200
+const MAX_WALL_BREACHES = 256
 const START_TIMEOUT = 180.0
 const HELLO_TIMEOUT = 10.0
 const STOP_GRACE = 2.0
@@ -64,6 +65,14 @@ func floors_arg(value) -> String:
 	return "all"
 
 
+static func clean_color(raw):
+	if raw is Array and raw.size() >= 3:
+		var c := Color(float(raw[0]), float(raw[1]), float(raw[2]))
+		if c.r >= 0.0 and c.r <= 1.0 and c.g >= 0.0 and c.g <= 1.0 and c.b >= 0.0 and c.b <= 1.0:
+			return [c.r, c.g, c.b]
+	return null
+
+
 func clean_object(raw) -> Dictionary:
 	if not raw is Dictionary:
 		return {}
@@ -79,7 +88,16 @@ func clean_object(raw) -> Dictionary:
 	var id = str(raw.get("id", "")).strip_edges().left(40)
 	if id == "":
 		return {}
-	return {"id": "sim:" + id, "size": size, "pos": pos, "rot": float(rot)}
+	var kind := str(raw.get("kind", "box"))
+	if not kind in ["box", "table", "chair", "lamp", "exit_sign", "custom_glb"]:
+		kind = "box"
+	var dir = raw.get("dir", Vector2.ZERO)
+	var clean_dir: Vector2 = dir if dir is Vector2 and dir.is_finite() else Vector2.ZERO
+	var out := {"id": "sim:" + id, "kind": kind, "size": size, "pos": pos, "rot": float(rot), "dir": clean_dir}
+	var col = clean_color(raw.get("color", null))
+	if col is Array:
+		out["color"] = col
+	return out
 
 
 func start(peer: int, options: Dictionary) -> void:
@@ -150,8 +168,13 @@ func command(peer: int, name: String, payload: Dictionary) -> void:
 			if o.is_empty() or (not s.private.has(o.id) and s.private.size() >= MAX_OBJECTS):
 				notify(peer, {"kind": "error", "message": "That object was rejected"})
 				return
+			var known: bool = s.private.has(o.id)
 			s.private[o.id] = o
-			push_objects(s)
+			if name == "object_update" and known and s.stream != null and s.sent_mark != -1:
+				s.sent_mark = hash(var_to_str(objects_for(s)))
+				send(s, {"type": "object_update", "object": o})
+			else:
+				push_objects(s)
 		"object_remove":
 			s.private.erase("sim:" + str(payload.get("id", "")))
 			push_objects(s)
@@ -161,8 +184,57 @@ func command(peer: int, name: String, payload: Dictionary) -> void:
 		"follow_scene":
 			s.follow_scene = bool(payload.get("value", true))
 			push_objects(s)
+		"toggle_exit":
+			send(s, {"type": "toggle_exit", "index": int(payload.get("index", -1))})
+		"set_blocked_exits":
+			send(s, {"type": "set_blocked_exits", "indices": payload.get("indices", [])})
+		"spawn_per_floor":
+			send(s, {"type": "spawn_per_floor", "counts": payload.get("counts", {}), "replace": bool(payload.get("replace", true))})
+		"set_knowledge_split":
+			send(s, {"type": "set_knowledge_split", "familiar": float(payload.get("familiar", 0.14)), "partial": float(payload.get("partial", 0.85)), "unfamiliar": float(payload.get("unfamiliar", 0.01))})
+		"set_time_limit":
+			send(s, {"type": "set_time_limit", "value": float(payload.get("value", 0.0))})
+		"apply_preset":
+			send(s, {"type": "apply_preset", "name": str(payload.get("name", ""))})
+		"set_theme":
+			send(s, {"type": "set_theme", "name": str(payload.get("name", "default"))})
+		"ignite_fire":
+			var at_f = payload.get("at", Vector2.INF)
+			send(s, {"type": "ignite_fire", "floor": int(payload.get("floor", 0)), "at": at_f if at_f is Vector2 and at_f.is_finite() else Vector2.INF})
+		"clear_fire":
+			send(s, {"type": "clear_fire"})
+		"select_attention":
+			send(s, {"type": "select_attention", "slot": int(payload.get("slot", -1))})
+		"set_memory_loss":
+			send(s, {"type": "set_memory_loss", "enabled": bool(payload.get("enabled", false)), "strength": float(payload.get("strength", 0.35))})
+		"breach_wall", "restore_wall":
+			var wid := int(payload.get("id", -1))
+			if wid < 0:
+				notify(peer, {"kind": "error", "message": "That wall segment was rejected"})
+				return
+			send(s, {"type": name, "id": wid})
+		"restore_walls":
+			send(s, {"type": "restore_walls"})
+		"optimizer_edit":
+			var spec = payload.get("spec", {})
+			send(s, {"type": "optimizer_edit", "op": str(payload.get("op", "")), "spec": spec if spec is Dictionary else {}})
+		"set_breached_walls":
+			send(s, {"type": "set_breached_walls", "ids": clean_wall_ids(payload.get("ids", []))})
+		"player_control":
+			var pm = payload.get("move", Vector2.ZERO)
+			send(s, {"type": "player_control", "slot": int(payload.get("slot", -1)), "move": pm if pm is Vector2 and pm.is_finite() else Vector2.ZERO, "sprint": bool(payload.get("sprint", false))})
 		_:
 			notify(peer, {"kind": "error", "message": "Unknown simulation command %s" % name})
+
+
+func clean_wall_ids(raw) -> Array:
+	var out := []
+	if not raw is Array:
+		return out
+	for v in raw.slice(0, MAX_WALL_BREACHES):
+		if (v is int or v is float) and int(v) >= 0 and not int(v) in out:
+			out.append(int(v))
+	return out
 
 
 func send(s: Dictionary, message: Dictionary) -> void:
@@ -315,7 +387,7 @@ func handle(s: Dictionary, message: Dictionary) -> void:
 				main.sim_frame.rpc_id(s.peer, stats, message.get("agents", PackedFloat32Array()))
 		"error":
 			fail(s, str(message.get("message", "The simulation failed")))
-		"objects_applied", "probe", "notice", "drill":
+		"objects_applied", "probe", "notice", "drill", "exits_updated", "walls_updated", "theme":
 			var info = message.duplicate()
 			info["kind"] = info["type"]
 			info.erase("type")

@@ -10,3 +10,13 @@ __pycache__/
 ml/runs/
 *.json.tmp
 server_data/
+
+# local artifacts
+checkpoints*/
+*.log
+*.pyc
+eval_suite/results/runs/
+eval_suite/results/logs/
+eval_suite/results/*/runs/
+eval_suite/results/*/logs/
+trained_exp_r3_rand_2h.json

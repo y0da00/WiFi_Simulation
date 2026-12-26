@@ -126,6 +126,15 @@ var _plastic_y: PackedFloat32Array = PackedFloat32Array()
 var _plastic_y_v4: Array[Vector4] = []
 var _plastic_h_out_v4: Array[Vector4] = []
 
+var attn_enabled: bool = false
+var attn_heads: int = 0
+var attn_head_dim: int = 0
+var attn_scale: float = 1.0
+var _attn_q: PackedFloat32Array = PackedFloat32Array()
+var _attn_k: PackedLinear = null
+var _attn_v: PackedLinear = null
+var last_attention_weights: PackedFloat32Array = PackedFloat32Array()
+
 
 func clear_state() -> void:
 	native = null
@@ -189,6 +198,14 @@ func clear_state() -> void:
 	_legacy_layers.clear()
 	_legacy_in_v4.clear()
 	plastic_enabled = false
+	attn_enabled = false
+	attn_heads = 0
+	attn_head_dim = 0
+	attn_scale = 1.0
+	_attn_q = PackedFloat32Array()
+	_attn_k = null
+	_attn_v = null
+	last_attention_weights = PackedFloat32Array()
 	plastic_dim = 0
 	plastic_h_size = 0
 	plastic_h_max = 1.0
@@ -564,6 +581,19 @@ func load_recurrent(parsed: Dictionary) -> bool:
 	_sum_pool_v4.resize(_phi_blocks)
 	_max_pool_v4.resize(_phi_blocks)
 	_pooled_v4.resize(_phi_blocks << 1)
+	last_attention_weights = PackedFloat32Array()
+	last_attention_weights.resize(entities)
+	last_attention_weights.fill(0.0)
+	if ent.has("attention") and ent["attention"] is Dictionary:
+		var attn: Dictionary = ent["attention"]
+		attn_heads = int(attn.get("heads", 0))
+		if attn_heads > 0 and (_phi_dim % attn_heads) == 0:
+			attn_head_dim = _phi_dim / attn_heads
+			attn_scale = 1.0 / sqrt(float(attn_head_dim))
+			_attn_q = parse_matrix(attn["query"])["weight"]
+			_attn_k = _build_packed_linear(parse_linear(attn["key"] as Dictionary))
+			_attn_v = _build_packed_linear(parse_linear(attn["value"] as Dictionary))
+			attn_enabled = true
 
 	ent_rho = parse_linear(ent["rho"])
 	var rho_in_dim: int = int(ent_rho["in_dim"])
@@ -669,16 +699,25 @@ func load_recurrent(parsed: Dictionary) -> bool:
 
 func setup_native(parsed: Dictionary) -> void:
 	native = null
-	if plastic_enabled or not allow_native or not ClassDB.class_exists(&"EvacPolicyNative"):
+	if not allow_native or not ClassDB.class_exists(&"EvacPolicyNative"):
 		return
 	var n: Object = ClassDB.instantiate(&"EvacPolicyNative")
 	if n == null:
 		return
 	if not n.setup(parsed):
-		push_warning("Native policy unavailable for %s: %s" % [source, n.get_error()])
+		push_warning("Native policy unavailable for %s" % source)
 		return
-	if n.get_hidden_size() == hidden_size and n.get_action_size() == action_size and n.get_obs_size() == obs_size:
+	var expected_state: int = hidden_size + (plastic_h_size if plastic_enabled else 0)
+	if n.get_hidden_size() == hidden_size and n.get_action_size() == action_size and n.get_obs_size() == obs_size and n.get_state_size() == expected_state:
 		native = n
+
+
+func has_attention() -> bool:
+	return attn_enabled
+
+
+func get_last_attention_weights() -> PackedFloat32Array:
+	return last_attention_weights
 
 
 func uses_native() -> bool:
@@ -989,7 +1028,12 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 		var native_res: Dictionary = step_native(obs, state)
 		if not native_res.is_empty():
 			return native_res
+	return step_gdscript(obs, state)
 
+
+func step_gdscript(obs: Array, state: PackedFloat32Array) -> Dictionary:
+	if not recurrent:
+		return step_legacy(obs)
 	var x: PackedFloat32Array = _obs_buf
 	var mean: PackedFloat32Array = obs_mean
 	var std: PackedFloat32Array = _obs_safe_std
@@ -1028,10 +1072,22 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 	var sum_pool: Array[Vector4] = _sum_pool_v4
 	var max_pool: Array[Vector4] = _max_pool_v4
 	var valid_count: int = 0
+	if last_attention_weights.size() != entities:
+		last_attention_weights.resize(entities)
+	last_attention_weights.fill(0.0)
+	var ent_valid: Array[bool] = []
+	ent_valid.resize(entities)
+	var k_all := PackedFloat32Array()
+	var v_all := PackedFloat32Array()
+	if attn_enabled:
+		k_all.resize(entities * _phi_dim)
+		v_all.resize(entities * _phi_dim)
 	for j in entities:
 		var base: int = ent_offset + j * ent_feat_cnt
 		if float(obs[base]) <= 0.5:
+			ent_valid[j] = false
 			continue
+		ent_valid[j] = true
 		_pack_floats_to_v4(x, base, ent_feat_cnt, ent_tok_v4, 0)
 		var h_tok: Array[Vector4] = ent_tok_v4
 		for phi_layer: PackedLinear in _ent_phi:
@@ -1046,6 +1102,26 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 				var v: Vector4 = h_tok[i]
 				sum_pool[i] = sum_pool[i] + v
 				max_pool[i] = max_pool[i].max(v)
+		if attn_enabled:
+			var k_v4: Array[Vector4] = _run_linear_v4(h_tok, _attn_k)
+			var v_v4: Array[Vector4] = _run_linear_v4(h_tok, _attn_v)
+			var e_base: int = j * _phi_dim
+			for pb in phi_blocks:
+				var kv: Vector4 = k_v4[pb]
+				var vv: Vector4 = v_v4[pb]
+				var bi: int = e_base + (pb << 2)
+				if (pb << 2) < _phi_dim:
+					k_all[bi] = kv.x
+					v_all[bi] = vv.x
+				if (pb << 2) + 1 < _phi_dim:
+					k_all[bi + 1] = kv.y
+					v_all[bi + 1] = vv.y
+				if (pb << 2) + 2 < _phi_dim:
+					k_all[bi + 2] = kv.z
+					v_all[bi + 2] = vv.z
+				if (pb << 2) + 3 < _phi_dim:
+					k_all[bi + 3] = kv.w
+					v_all[bi + 3] = vv.w
 		valid_count += 1
 
 	var pooled_v4: Array[Vector4] = _pooled_v4
@@ -1053,8 +1129,54 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 		var total_pooled: int = phi_blocks << 1
 		for i in total_pooled:
 			pooled_v4[i] = Vector4.ZERO
+	elif attn_enabled:
+		var attn_pool := PackedFloat32Array()
+		attn_pool.resize(_phi_dim)
+		attn_pool.fill(0.0)
+		var scores := PackedFloat32Array()
+		scores.resize(entities)
+		var exps := PackedFloat32Array()
+		exps.resize(entities)
+		for hi in attn_heads:
+			var q_base: int = hi * attn_head_dim
+			var max_s: float = -1.0e30
+			for j in entities:
+				if not ent_valid[j]:
+					scores[j] = -1.0e9
+					continue
+				var k_base: int = j * _phi_dim + q_base
+				var dot: float = 0.0
+				for d in attn_head_dim:
+					dot += k_all[k_base + d] * _attn_q[q_base + d]
+				var s: float = dot * attn_scale
+				scores[j] = s
+				if s > max_s:
+					max_s = s
+			var sum_exp: float = 0.0
+			for j in entities:
+				if not ent_valid[j]:
+					exps[j] = 0.0
+					continue
+				var ex: float = exp(scores[j] - max_s)
+				exps[j] = ex
+				sum_exp += ex
+			var inv_sum: float = 1.0 / sum_exp if sum_exp > 0.0 else 0.0
+			for j in entities:
+				if not ent_valid[j]:
+					continue
+				var w: float = exps[j] * inv_sum
+				last_attention_weights[j] += w / float(attn_heads)
+				var v_base: int = j * _phi_dim + q_base
+				for d in attn_head_dim:
+					attn_pool[q_base + d] += w * v_all[v_base + d]
+		_pack_floats_to_v4(attn_pool, 0, _phi_dim, pooled_v4, 0)
+		for i in phi_blocks:
+			pooled_v4[phi_blocks + i] = max_pool[i]
 	else:
 		var inv: float = 1.0 / float(valid_count)
+		for j in entities:
+			if ent_valid[j]:
+				last_attention_weights[j] = inv
 		for i in phi_blocks:
 			pooled_v4[i] = sum_pool[i] * inv
 			pooled_v4[phi_blocks + i] = max_pool[i]
@@ -1314,9 +1436,11 @@ func step(obs: Array, state: PackedFloat32Array) -> Dictionary:
 
 
 func step_native(obs: Array, state: PackedFloat32Array) -> Dictionary:
+	var expected_state: int = hidden_size + (plastic_h_size if plastic_enabled else 0)
 	var out: PackedFloat32Array = native.step(PackedFloat64Array(obs), state)
-	if out.size() < action_size + hidden_size:
+	if out.size() < action_size + expected_state:
 		return {}
+	last_attention_weights = native.get_last_attention()
 	var action: Array = []
 	action.resize(action_size)
 	for i: int in action_size:

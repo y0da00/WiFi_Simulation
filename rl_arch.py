@@ -5,18 +5,21 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-OBS_SIZE = 270
+OBS_SIZE = 274
 ACTION_SIZE = 3
 RAYS = 24
 RAY_CHANNELS = 5
 ENTITIES = 12
 ENTITY_FEATURES = 11
-PROPRIO = 18
-ADRENALINE_INDEX = OBS_SIZE - 1
+PROPRIO = 22
+ADRENALINE_INDEX = 269
 HIDDEN = 96
 GEO_DIM = 64
 ENT_DIM = 64
 PHI_DIM = 32
+ATTN_HEADS = 4
+ATTN_HEAD_DIM = PHI_DIM // ATTN_HEADS
+ATTN_SCALE = float(ATTN_HEAD_DIM) ** -0.5
 CONV_CHANNELS = 16
 CORE_IN = GEO_DIM + ENT_DIM + PROPRIO
 CRITIC_SIZE = 16
@@ -35,11 +38,13 @@ PLASTIC_MOD_SCALE = 0.25
 ACTOR_STATE_SIZE = HIDDEN + PLASTIC_H_SIZE
 
 if RAY_END != 120 or ENT_END != 252 or OBS_SIZE - ENT_END != PROPRIO:
-    raise RuntimeError("actor observation layout is not 120 + 132 + 18")
-if CORE_IN != 146 or CRITIC_IN != 162 or CONV_CHANNELS * RAYS != 384:
+    raise RuntimeError("actor observation layout is not 120 + 132 + 22")
+if CORE_IN != 150 or CRITIC_IN != 166 or CONV_CHANNELS * RAYS != 384:
     raise RuntimeError("encoder widths do not match the export contract")
 if 3 * HIDDEN != 288:
     raise RuntimeError("gru gate width is not 288")
+if ATTN_HEADS * ATTN_HEAD_DIM != PHI_DIM:
+    raise RuntimeError("attention head width does not divide phi dim")
 
 
 def _ortho(module, gain):
@@ -117,29 +122,47 @@ class EntityEncoder(nn.Module):
         super().__init__()
         self.phi1 = nn.Linear(ENTITY_FEATURES, PHI_DIM)
         self.phi2 = nn.Linear(PHI_DIM, PHI_DIM)
+        self.attn_q = nn.Parameter(torch.empty(ATTN_HEADS, ATTN_HEAD_DIM))
+        self.attn_k = nn.Linear(PHI_DIM, PHI_DIM)
+        self.attn_v = nn.Linear(PHI_DIM, PHI_DIM)
         self.rho = nn.Linear(PHI_DIM * 2, ENT_DIM)
         _ortho(self.phi1, 2.0 ** 0.5)
         _ortho(self.phi2, 2.0 ** 0.5)
+        nn.init.orthogonal_(self.attn_q, 0.5)
+        _ortho(self.attn_k, 1.0)
+        _ortho(self.attn_v, 1.0)
         _ortho(self.rho, 2.0 ** 0.5)
+        self.last_attention_weights = None
 
-    def forward(self, tokens, mask):
+    def forward_with_weights(self, tokens, mask):
+        batch = tokens.shape[0]
+        count_e = tokens.shape[1]
         h = torch.relu(self.phi1(tokens))
         h = torch.relu(self.phi2(h))
+        k = self.attn_k(h).reshape(batch, count_e, ATTN_HEADS, ATTN_HEAD_DIM)
+        v = self.attn_v(h).reshape(batch, count_e, ATTN_HEADS, ATTN_HEAD_DIM)
+        scores = (k * self.attn_q.unsqueeze(0).unsqueeze(0)).sum(dim=-1) * ATTN_SCALE
+        scores = scores.masked_fill(~mask.unsqueeze(-1), -1.0e9)
         mask_f = mask.to(dtype=h.dtype).unsqueeze(-1)
-        count = mask_f.sum(dim=1).clamp(min=1.0)
-        mean = (h * mask_f).sum(dim=1) / count
+        weights = torch.softmax(scores, dim=1) * mask_f
+        none = ~mask.any(dim=1, keepdim=True)
+        weights = torch.where(none.unsqueeze(-1), torch.zeros_like(weights), weights)
+        attn_pool = (weights.unsqueeze(-1) * v).sum(dim=1).reshape(batch, PHI_DIM)
         filled = h.masked_fill(~mask.unsqueeze(-1), -1.0e9)
         maxv = filled.max(dim=1).values
-        none = ~mask.any(dim=1, keepdim=True)
-        mean = torch.where(none, torch.zeros_like(mean), mean)
         maxv = torch.where(none, torch.zeros_like(maxv), maxv)
-        pooled = torch.cat([mean, maxv], dim=-1)
-        return torch.relu(self.rho(pooled))
+        pooled = torch.cat([attn_pool, maxv], dim=-1)
+        out = torch.relu(self.rho(pooled))
+        mean_weights = weights.mean(dim=-1)
+        self.last_attention_weights = mean_weights.detach()
+        return out, mean_weights
+
+    def forward(self, tokens, mask):
+        out, _weights = self.forward_with_weights(tokens, mask)
+        return out
 
 
 class NeuromodulatedPlasticLayer(nn.Module):
-    """Differentiable Hebbian fast-weight layer (Miconi et al.) modulated by GRU state and adrenaline."""
-
     def __init__(self, hidden_dim=HIDDEN, plastic_dim=PLASTIC_DIM, h_max=PLASTIC_H_MAX, mod_scale=PLASTIC_MOD_SCALE):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -162,7 +185,6 @@ class NeuromodulatedPlasticLayer(nn.Module):
         return torch.sigmoid(self.eta_raw)
 
     def step(self, h, hebb_state, adrenaline):
-        # h: (B, hidden_dim), hebb_state: (B, D, D), adrenaline: (B,)
         x = torch.tanh(self.in_proj(h))
         w_eff = self.base_weight.unsqueeze(0) + self.alpha.unsqueeze(0) * hebb_state
         y = torch.tanh(torch.bmm(w_eff, x.unsqueeze(-1)).squeeze(-1) + self.base_bias)
@@ -213,47 +235,45 @@ class EvacActorCritic(nn.Module):
         return self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).exp()
 
     def action_dist(self, mean):
-        return Normal(mean, self.std().expand_as(mean))
+        return Normal(mean, self.std())
 
-    def _encode(self, normed, raw, geo, ent):
-        lead = normed.shape[:-1]
-        flat_n = normed.reshape(-1, OBS_SIZE)
-        flat_r = raw.reshape(-1, OBS_SIZE)
-        rays = flat_n[:, :RAY_END].reshape(-1, RAYS, RAY_CHANNELS).transpose(1, 2).contiguous()
-        tokens = flat_n[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)
-        valid = flat_r[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)[:, :, 0] > 0.5
-        proprio = flat_n[:, ENT_END:]
-        feat = torch.cat([geo(rays), ent(tokens, valid), proprio], dim=-1)
+    def _encode(self, obs, rms, geo_enc, ent_enc):
+        lead = obs.shape[:-1]
+        flat = obs.reshape(-1, OBS_SIZE)
+        norm = rms.normalize(flat)
+        rays = norm[:, :RAY_END].reshape(-1, RAYS, RAY_CHANNELS).transpose(1, 2).contiguous()
+        raw_ent = flat[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)
+        mask = raw_ent[:, :, 0] > 0.5
+        norm_ent = norm[:, RAY_END:ENT_END].reshape(-1, ENTITIES, ENTITY_FEATURES)
+        proprio = norm[:, ENT_END:]
+        geo = geo_enc(rays)
+        ent = ent_enc(norm_ent, mask)
+        feat = torch.cat([geo, ent, proprio], dim=-1)
         return feat.reshape(*lead, CORE_IN)
 
     def actor_features(self, obs):
-        if obs.shape[-1] != OBS_SIZE:
-            raise ValueError(f"expected obs {OBS_SIZE}, got {obs.shape[-1]}")
-        return self._encode(self.obs_rms.normalize(obs), obs, self.actor_geo, self.actor_ent)
+        return self._encode(obs, self.obs_rms, self.actor_geo, self.actor_ent)
 
     def critic_features(self, obs, critic):
-        if obs.shape[-1] != OBS_SIZE:
-            raise ValueError(f"expected obs {OBS_SIZE}, got {obs.shape[-1]}")
-        if critic.shape[-1] != CRITIC_SIZE:
-            raise ValueError(f"expected critic {CRITIC_SIZE}, got {critic.shape[-1]}")
-        style = self._encode(self.critic_obs_rms.normalize(obs), obs, self.critic_geo, self.critic_ent)
-        priv = self.critic_priv_rms.normalize(critic)
-        return torch.cat([style, priv], dim=-1)
+        base = self._encode(obs, self.critic_obs_rms, self.critic_geo, self.critic_ent)
+        priv = self.critic_priv_rms.normalize(critic.reshape(-1, CRITIC_SIZE)).reshape(*critic.shape[:-1], CRITIC_SIZE)
+        return torch.cat([base, priv], dim=-1)
 
-    def actor_head(self, hidden):
-        return self.actor_fc2(torch.tanh(self.actor_fc1(hidden)))
+    def actor_head(self, h):
+        return self.actor_fc2(torch.tanh(self.actor_fc1(h)))
 
-    def value_head(self, hidden):
-        return self.value_fc2(torch.tanh(self.value_fc1(hidden))).squeeze(-1)
+    def value_head(self, h):
+        return self.value_fc2(torch.tanh(self.value_fc1(h))).squeeze(-1)
 
     def _gru_loop(self, gru, feat, hidden, head, dones):
-        if hidden.shape[0] != feat.shape[0] or hidden.shape[-1] != HIDDEN:
-            raise ValueError("hidden state does not match the batch")
+        batch = feat.shape[0]
+        if hidden.shape[0] != batch or hidden.shape[-1] != HIDDEN:
+            raise ValueError(f"hidden shape {tuple(hidden.shape)} does not match ({batch}, {HIDDEN})")
         self_flat = getattr(gru, "flatten_parameters", None)
         if self_flat is not None:
             gru.flatten_parameters()
-        outputs = []
         h = hidden
+        outputs = []
         for t in range(feat.shape[1]):
             _y, hn = gru(feat[:, t:t + 1, :].contiguous(), h.unsqueeze(0).contiguous())
             h = hn.squeeze(0)
@@ -386,6 +406,20 @@ def export_actor_json(model, path):
                     "activation": "relu",
                 },
             ],
+            "attention": {
+                "heads": ATTN_HEADS,
+                "query": _lists(ent.attn_q),
+                "key": {
+                    "weight": _lists(ent.attn_k.weight),
+                    "bias": _lists(ent.attn_k.bias),
+                    "activation": "",
+                },
+                "value": {
+                    "weight": _lists(ent.attn_v.weight),
+                    "bias": _lists(ent.attn_v.bias),
+                    "activation": "",
+                },
+            },
             "rho": {
                 "weight": _lists(ent.rho.weight),
                 "bias": _lists(ent.rho.bias),
@@ -456,6 +490,8 @@ def load_actor_json(path, device="cpu"):
         raise ValueError(f"{path} obs_size is {data.get('obs_size')}, expected {OBS_SIZE}")
     if "plastic" not in data:
         raise ValueError(f"{path} is missing plastic layer weights")
+    if "attention" not in data.get("entity", {}):
+        raise ValueError(f"{path} is missing entity attention weights")
     model = EvacActorCritic()
     _load_into(model.actor_geo.conv1.weight, data["geometry"]["conv"][0]["weight"])
     _load_into(model.actor_geo.conv1.bias, data["geometry"]["conv"][0]["bias"])
@@ -467,6 +503,14 @@ def load_actor_json(path, device="cpu"):
     _load_into(model.actor_ent.phi1.bias, data["entity"]["phi"][0]["bias"])
     _load_into(model.actor_ent.phi2.weight, data["entity"]["phi"][1]["weight"])
     _load_into(model.actor_ent.phi2.bias, data["entity"]["phi"][1]["bias"])
+    attn = data["entity"]["attention"]
+    if int(attn.get("heads", -1)) != ATTN_HEADS:
+        raise ValueError(f"{path} attention heads is {attn.get('heads')}, expected {ATTN_HEADS}")
+    _load_into(model.actor_ent.attn_q, attn["query"])
+    _load_into(model.actor_ent.attn_k.weight, attn["key"]["weight"])
+    _load_into(model.actor_ent.attn_k.bias, attn["key"]["bias"])
+    _load_into(model.actor_ent.attn_v.weight, attn["value"]["weight"])
+    _load_into(model.actor_ent.attn_v.bias, attn["value"]["bias"])
     _load_into(model.actor_ent.rho.weight, data["entity"]["rho"]["weight"])
     _load_into(model.actor_ent.rho.bias, data["entity"]["rho"]["bias"])
     _load_into(model.actor_gru.weight_ih_l0, data["core"]["weight_ih"])
@@ -497,11 +541,10 @@ def load_actor_json(path, device="cpu"):
     mean = torch.tensor(norm["mean"], dtype=torch.float32)
     std = torch.tensor(norm["std"], dtype=torch.float32)
     if mean.numel() != OBS_SIZE or std.numel() != OBS_SIZE:
-        raise ValueError(f"obs_norm length is not {OBS_SIZE}")
+        raise ValueError(f"{path} obs_norm size does not match {OBS_SIZE}")
     model.obs_rms.mean.copy_(mean)
-    model.obs_rms.std.copy_(std.clamp(min=1e-8))
-    model.obs_rms.var.copy_(model.obs_rms.std.pow(2))
-    model.obs_rms.count.fill_(RMS_COUNT_CAP)
+    model.obs_rms.std.copy_(std)
+    model.obs_rms.var.copy_(std * std)
     model.obs_rms.clip = float(norm.get("clip", CLIP_OBS))
     model.to(device)
     model.eval()
