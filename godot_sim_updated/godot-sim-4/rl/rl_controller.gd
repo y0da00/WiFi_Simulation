@@ -18,7 +18,7 @@ const MAX_EXIT_TOKENS = 1
 const SIGN_DISTANCE = 3.0
 const PARTIAL_SIGN_PROB = 0.70
 const RUN_SPEED_REF = 4.0
-const PROPRIO_SIZE = 18
+const PROPRIO_SIZE = 22
 const OBS_SIZE = RAY_COUNT * RAY_CHANNELS + ENTITY_SLOTS * ENTITY_FEATURES + PROPRIO_SIZE
 const CRITIC_SIZE = 16
 const WAYPOINT_CELLS = 8
@@ -44,9 +44,16 @@ const STAIR_HAZARD = 1.0
 const SPRINT_STUMBLE_MULT = 1.6
 const EXHAUSTED_STUMBLE_MULT = 1.3
 const EXIT_SIGHT_RADIUS = 10.0
-const FAMILIAR_CHANCE = 0.30
-const PARTIAL_CHANCE = 0.40
-const UNFAMILIAR_CHANCE = 0.30
+const FAMILIAR_CHANCE = 0.14
+const PARTIAL_CHANCE = 0.85
+const UNFAMILIAR_CHANCE = 0.01
+const CYCLE_WINDOW = 20
+const CYCLE_PATH_MIN = 2.4
+const CYCLE_NET_MAX = 0.75
+const MAX_NOVEL_CELLS = 120
+const MAX_REVISIT_MULT = 6.0
+const BLOCKED_DISCOVER_RADIUS = 6.0
+const SIGN_SIGHT_RADIUS = 10.0
 const PARTIAL_ANGLE_NOISE = PI * 40.0 / 180.0
 const STAIR_ENTRY_DEPTH = 0.8
 const STAIR_ENTRY_PAD = 0.14
@@ -76,6 +83,8 @@ var finished_start_floor := 0
 var finished_floor := 0
 var total_descended := 0
 var rewards := Rewards.new()
+var entity_targets: Array = []
+var last_attention_links: Array = []
 
 var episode := 0
 var decision_steps := 0
@@ -89,6 +98,11 @@ var door_passes := {}
 var visited_cells := {}
 var visit_key := Vector3i(1 << 30, 0, 0)
 var recent_positions := []
+var cycle_positions := []
+var novel_cells_awarded := 0
+var prev_move_dir := Vector2.ZERO
+var cycle_events := 0
+var discovered_blocked := {}
 var window_contacts := 0
 var window_push := 0.0
 var window_hazard := 0.0
@@ -311,6 +325,11 @@ func init_active_episode(target_floor: int, spawn_pos: Vector2) -> void:
 	visit_key = visit_cell(spawn_pos)
 	visited_cells = {visit_key: 1}
 	recent_positions = []
+	cycle_positions = []
+	novel_cells_awarded = 0
+	prev_move_dir = Vector2.ZERO
+	cycle_events = 0
+	discovered_blocked = {}
 
 
 func visit_cell(p: Vector2) -> Vector3i:
@@ -340,8 +359,10 @@ func update_stair(pos: Vector2) -> void:
 	for s in nav.stairs_touching(floor_index):
 		if not s.inside(pos, STAIR_ENTRY_PAD):
 			continue
+		if absf(s.lateral(pos)) > s.width * 0.5 + 0.05:
+			continue
 		var x: float = s.along(pos)
-		if (floor_index == s.lo and x <= STAIR_ENTRY_DEPTH) or (floor_index == s.hi and x >= s.run - STAIR_ENTRY_DEPTH):
+		if (floor_index == s.lo and x >= -STAIR_ENTRY_PAD and x <= STAIR_ENTRY_DEPTH) or (floor_index == s.hi and x >= s.run - STAIR_ENTRY_DEPTH and x <= s.run + STAIR_ENTRY_PAD):
 			enter_stair(s)
 			return
 
@@ -366,9 +387,17 @@ func clear_stair() -> void:
 
 
 func leave_stair(next_floor: int) -> void:
+	var leaving = stair
 	clear_stair()
 	if next_floor != floor_index:
 		change_floor(next_floor)
+	var pos: Vector2 = agent.plane_position()
+	var idx: int = nav.cell_at(pos)
+	if idx < 0 or nav_floor.in_floor[idx] == 0 or nav_floor.raw[idx] == 1:
+		var fallback: Vector2 = leaving.foot_point if leaving != null and floor_index == leaving.lo else (leaving.top_point if leaving != null else pos)
+		var near: int = nav.nearest_walkable(nav_floor, fallback)
+		var safe_p: Vector2 = nav.center(near) if near >= 0 else fallback
+		agent.global_position = Vector3(safe_p.x, nav_floor.y + agent.HALF_HEIGHT, safe_p.y)
 	agent.floor_y = nav_floor.y
 	agent.follow_ground()
 	agent.collision_layer = world.agent_mask(floor_index)
@@ -416,13 +445,26 @@ func track() -> void:
 		return
 	var at_exit: bool = stair == null and on_floor and nav_floor.exit[idx] == 1
 	if agent.fallen:
+		update_pinning(pos)
 		if at_exit:
 			finish("exit")
 		return
+	agent.pinned = false
 	remember_crowd(pos)
-	var h_lvl := hazard_level(pos, idx)
+	var dt := get_physics_process_delta_time()
+	var f_lvl: float = world.fire_grid.fire_at(floor_index, pos) if world != null and world.fire_grid != null else 0.0
+	var s_lvl: float = world.fire_grid.smoke_at(floor_index, pos) if world != null and world.fire_grid != null else 0.0
+	var h_lvl := clampf(maxf(hazard_level(pos, idx), maxf(f_lvl, s_lvl * 0.75)), 0.0, 1.0)
 	window_hazard = maxf(window_hazard, h_lvl)
-	update_physiology(pos, h_lvl, get_physics_process_delta_time())
+	update_physiology(pos, h_lvl, dt)
+	if s_lvl > 0.15:
+		gain("smoke_exposure", s_lvl / float(world.action_repeat))
+	if f_lvl > 0.35:
+		gain("fire_damage", f_lvl / float(world.action_repeat))
+		agent.fire_exposure += f_lvl * dt * 0.45
+		if agent.fire_exposure >= 1.0:
+			finish("fire")
+			return
 	if agent.wall_contact:
 		gain("wall", 1.0 / world.action_repeat)
 	if agent.agent_contact:
@@ -447,11 +489,16 @@ func track() -> void:
 			var room: int = nav_floor.room_of[idx]
 			if room >= 0 and room_key(room) != current_room:
 				enter_room(room)
+	check_blocked_discovery(pos)
 	var key := visit_cell(pos)
 	if key != visit_key:
 		visit_key = key
 		if visited_cells.has(key):
-			gain("cell_revisit")
+			var mult := minf(float(visited_cells[key]), MAX_REVISIT_MULT)
+			gain("cell_revisit", mult)
+		elif novel_cells_awarded < MAX_NOVEL_CELLS:
+			novel_cells_awarded += 1
+			gain("novel_cell")
 		visited_cells[key] = visited_cells.get(key, 0) + 1
 
 
@@ -556,6 +603,10 @@ func begin_decision() -> bool:
 	gain("time")
 	if agent.sprinting:
 		gain("sprint", 1.0 - agent.stamina)
+		if agent.wall_contact or agent.agent_contacts > 0 or agent.current_speed() < 0.5 * agent.walk_speed:
+			gain("sprint_waste")
+		elif agent.stamina > 0.25 and not agent.exhausted:
+			gain("sprint_smart")
 	if not agent.fallen:
 		var pos: Vector2 = agent.plane_position()
 		recent_positions.append(pos)
@@ -563,6 +614,17 @@ func begin_decision() -> bool:
 			recent_positions.pop_front()
 		if recent_positions.size() == IDLE_WINDOW and recent_positions[0].distance_to(pos) < IDLE_DISTANCE:
 			gain("idle")
+		cycle_positions.append(pos)
+		if cycle_positions.size() > CYCLE_WINDOW:
+			cycle_positions.pop_front()
+		if cycle_positions.size() == CYCLE_WINDOW:
+			var path_len := 0.0
+			for ci in range(1, cycle_positions.size()):
+				path_len += cycle_positions[ci - 1].distance_to(cycle_positions[ci])
+			var net_disp: float = cycle_positions[0].distance_to(pos)
+			if path_len >= CYCLE_PATH_MIN and net_disp <= CYCLE_NET_MAX:
+				cycle_events += 1
+				gain("cycle")
 		consider_stumble()
 	decision_steps += 1
 	if not world.drill and decision_steps >= max_steps:
@@ -644,7 +706,8 @@ func update_physiology(pos: Vector2, h_lvl: float, delta: float) -> void:
 	var stalled := 0.0
 	if agent.requested_movement.length() > 0.25 and (agent.current_speed() < 0.35 * agent.walk_speed or agent.wall_contact):
 		stalled = 1.0
-	agent.update_adrenaline(delta, h_lvl, crowd_pressure, stalled, contagion)
+	var time_u: float = world.escape_time_urgency() if world != null and world.has_method("escape_time_urgency") else 0.0
+	agent.update_adrenaline(delta, h_lvl, crowd_pressure, stalled, contagion, time_u)
 	adrenaline_peak = maxf(adrenaline_peak, agent.adrenaline)
 	adrenaline_sum += agent.adrenaline
 	adrenaline_ticks += 1
@@ -770,15 +833,17 @@ func ray_observation() -> Array:
 	var cell: float = nav.CELL
 	ensure_ray_dirs()
 	var yaw: float = agent.heading_yaw()
+	var smoke_here: float = world.fire_grid.smoke_at(floor_index, pos) if world != null and world.fire_grid != null else 0.0
+	var eff_ray_len := lerpf(RAY_LENGTH, 2.2, clampf(smoke_here, 0.0, 1.0))
 	var axis_f := Vector2(-sin(yaw), -cos(yaw))
 	var axis_r := Vector2(cos(yaw), -sin(yaw))
 
 	for k in RAY_COUNT:
 		var l: Vector2 = ray_dirs[k]
 		var dir2: Vector2 = axis_r * l.x + axis_f * l.y
-		query.to = from + Vector3(dir2.x, 0.0, dir2.y) * RAY_LENGTH
+		query.to = from + Vector3(dir2.x, 0.0, dir2.y) * eff_ray_len
 		var hit := space.intersect_ray(query)
-		var phys_dist := RAY_LENGTH
+		var phys_dist := eff_ray_len
 		var phys_is_wall := false
 		var phys_is_door := false
 		var hit_point := query.to
@@ -791,6 +856,8 @@ func ray_observation() -> Array:
 				phys_is_wall = true
 			if hit.collider.has_meta("user_object") and (object_ray_distance < 0.0 or phys_dist < object_ray_distance):
 				object_ray_distance = phys_dist
+			if hit.collider.has_meta("blocked_exit"):
+				discovered_blocked[int(hit.collider.get_meta("blocked_exit"))] = true
 
 		var exit_dist := INF
 		var stair_dist := INF
@@ -876,6 +943,7 @@ func make_token(rel_local: Vector2, dist: float, rel_vel_local: Vector2, kind: i
 
 func entity_observation() -> Array:
 	var tokens := []
+	entity_targets.clear()
 	var pos: Vector2 = agent.plane_position()
 	var y: float = agent.global_position.y
 	var r2 := ENTITY_RADIUS * ENTITY_RADIUS
@@ -902,6 +970,7 @@ func entity_observation() -> Array:
 		var rel_local := world_to_local(other_body.plane_position() - pos)
 		var rel_vel := Vector2(other_body.velocity.x - agent.velocity.x, other_body.velocity.z - agent.velocity.z)
 		tokens.append(make_token(rel_local, sqrt(entry[0]), world_to_local(rel_vel), 0))
+		entity_targets.append([other_body.global_position.x, other_body.global_position.y, other_body.global_position.z, 0])
 
 	if stair == null:
 		var nearby_doors := []
@@ -918,6 +987,7 @@ func entity_observation() -> Array:
 			if not point_in_sight(pt, nav_floor.y):
 				continue
 			tokens.append(make_token(world_to_local(pt - pos), sqrt(entry[0]), Vector2.ZERO, 1))
+			entity_targets.append([pt.x, nav_floor.y + 1.0, pt.y, 1])
 			door_added += 1
 
 	if nav.multifloor:
@@ -926,6 +996,7 @@ func entity_observation() -> Array:
 			var dist := pos.distance_to(foot_pt)
 			if dist <= ENTITY_RADIUS:
 				tokens.append(make_token(world_to_local(foot_pt - pos), dist, Vector2.ZERO, 2))
+				entity_targets.append([foot_pt.x, nav.floors[stair.lo].y + 1.0, foot_pt.y, 2])
 		else:
 			var nearby_stairs := []
 			for s in nav_floor.stairs_out:
@@ -948,6 +1019,7 @@ func entity_observation() -> Array:
 				if not in_b and not point_in_sight(check_pt, nav_floor.y) and not nav.line_clear(nav_floor, pos, check_pt):
 					continue
 				tokens.append(make_token(world_to_local(pt - pos), sqrt(entry[0]), Vector2.ZERO, 2))
+				entity_targets.append([pt.x, nav_floor.y + 1.0, pt.y, 2])
 				stair_added += 1
 
 	if stair == null:
@@ -955,16 +1027,27 @@ func entity_observation() -> Array:
 		if seen.visible:
 			var ex_pos: Vector2 = seen.position
 			tokens.append(make_token(world_to_local(ex_pos - pos), seen.distance, Vector2.ZERO, 3))
+			entity_targets.append([ex_pos.x, nav_floor.y + 1.0, ex_pos.y, 3])
 
-	var emit_sign := knowledge == Knowledge.FAMILIAR or (knowledge == Knowledge.PARTIAL and partial_sign_available)
-	if emit_sign:
-		var to_wp := route_waypoint(pos) - pos
-		if to_wp.length() > 0.05:
-			var dir := to_wp.normalized()
-			if knowledge == Knowledge.PARTIAL:
-				dir = dir.rotated(partial_angle_offset)
-			var local_dir := world_to_local(dir)
-			tokens.append(make_token(local_dir * SIGN_DISTANCE, SIGN_DISTANCE, Vector2.ZERO, 4))
+	var seen_sign := visible_exit_sign(pos)
+	if seen_sign.visible:
+		var sdir: Vector2 = seen_sign.dir
+		var local_sdir := world_to_local(sdir)
+		tokens.append(make_token(local_sdir * SIGN_DISTANCE, clampf(seen_sign.dist, 0.0, ENTITY_RADIUS), local_sdir * REL_VEL_SCALE, 4))
+		var sign_pt := pos + sdir * minf(seen_sign.dist, SIGN_DISTANCE)
+		entity_targets.append([sign_pt.x, nav_floor.y + 1.8, sign_pt.y, 4])
+	else:
+		var emit_sign := knowledge == Knowledge.FAMILIAR or (knowledge == Knowledge.PARTIAL and partial_sign_available)
+		if emit_sign:
+			var to_wp := route_waypoint_for_sign(pos) - pos
+			if to_wp.length() > 0.05:
+				var dir := to_wp.normalized()
+				if knowledge == Knowledge.PARTIAL:
+					dir = dir.rotated(partial_angle_offset)
+				var local_dir := world_to_local(dir)
+				tokens.append(make_token(local_dir * SIGN_DISTANCE, SIGN_DISTANCE, Vector2.ZERO, 4))
+				var wp_pt := pos + dir * SIGN_DISTANCE
+				entity_targets.append([wp_pt.x, nav_floor.y + 1.4, wp_pt.y, 4])
 
 	var values := []
 	for j in ENTITY_SLOTS:
@@ -1003,6 +1086,10 @@ func proprio_observation() -> Array:
 		float(prev_action[1]),
 		float(prev_action[2]),
 		clampf(agent.adrenaline, 0.0, 1.0),
+		clampf(agent.walk_speed / 1.5, 0.0, 2.0),
+		clampf(agent.stamina_regen_mult, 0.0, 2.5),
+		clampf(agent.standup_mult, 0.0, 2.5),
+		clampf(agent.panic_sens, 0.0, 2.5),
 	]
 
 
@@ -1080,15 +1167,64 @@ func point_in_sight(target: Vector2, target_y: float) -> bool:
 
 
 func sample_knowledge() -> void:
-	var total := FAMILIAR_CHANCE + PARTIAL_CHANCE + UNFAMILIAR_CHANCE
+	var w_fam := FAMILIAR_CHANCE
+	var w_par := PARTIAL_CHANCE
+	var w_unf := UNFAMILIAR_CHANCE
+	if world != null and "knowledge_weights" in world and world.knowledge_weights.size() == 3:
+		w_fam = maxf(0.0, float(world.knowledge_weights[0]))
+		w_par = maxf(0.0, float(world.knowledge_weights[1]))
+		w_unf = maxf(0.0, float(world.knowledge_weights[2]))
+	var total := w_fam + w_par + w_unf
+	if total <= 0.0:
+		w_fam = FAMILIAR_CHANCE
+		w_par = PARTIAL_CHANCE
+		w_unf = UNFAMILIAR_CHANCE
+		total = w_fam + w_par + w_unf
 	var roll: float = world.rng.randf() * total
-	if roll < FAMILIAR_CHANCE:
+	if roll < w_fam:
 		knowledge = Knowledge.FAMILIAR
-	elif roll < FAMILIAR_CHANCE + PARTIAL_CHANCE:
+	elif roll < w_fam + w_par:
 		knowledge = Knowledge.PARTIAL
 	else:
 		knowledge = Knowledge.UNFAMILIAR
 	partial_angle_offset = world.rng.randf_range(-PARTIAL_ANGLE_NOISE, PARTIAL_ANGLE_NOISE)
+
+
+func check_blocked_discovery(pos: Vector2) -> void:
+	if stair != null or nav_floor == null or floor_index != nav.ground:
+		return
+	for b_idx in nav_floor.blocked_indices:
+		if discovered_blocked.has(b_idx):
+			continue
+		var bp: Vector2 = nav_floor.all_exits[b_idx]
+		if pos.distance_to(bp) <= BLOCKED_DISCOVER_RADIUS:
+			if point_in_sight(bp, nav_floor.y) or nav.line_clear(nav_floor, pos, bp):
+				discovered_blocked[b_idx] = true
+
+
+func route_waypoint_for_sign(pos: Vector2) -> Vector2:
+	if stair == null and nav_floor != null and floor_index == nav.ground and not nav_floor.blocked_indices.is_empty() and discovered_blocked.is_empty():
+		return nav.nominal_waypoint(floor_index, pos, stair, WAYPOINT_CELLS)
+	return route_waypoint(pos)
+
+
+func visible_exit_sign(pos: Vector2) -> Dictionary:
+	if stair != null or nav_floor == null or world == null or not ("exit_signs" in world):
+		return {"visible": false, "pos": Vector2.ZERO, "dir": Vector2.ZERO, "dist": INF}
+	var best_dist := INF
+	var best_pos := Vector2.ZERO
+	var best_dir := Vector2.ZERO
+	for sg in world.exit_signs:
+		if int(sg.get("floor", -1)) != floor_index:
+			continue
+		var sp: Vector2 = sg.pos
+		var dist := pos.distance_to(sp)
+		if dist <= SIGN_SIGHT_RADIUS and dist < best_dist:
+			if point_in_sight(sp, nav_floor.y) or nav.line_clear(nav_floor, pos, sp):
+				best_dist = dist
+				best_pos = sp
+				best_dir = sg.dir
+	return {"visible": best_dist < INF, "pos": best_pos, "dir": best_dir, "dist": best_dist}
 
 
 func knowledge_name() -> String:
@@ -1185,8 +1321,67 @@ func set_action(action) -> void:
 	var a2 := clampf(float(move[2]), -1.0, 1.0) if move.size() >= 3 else 0.0
 	prev_action = [a0, a1, a2]
 	var local_dir := Vector2(a0, a1).limit_length(1.0)
+	if local_dir.length() > 0.2 and prev_move_dir.length() > 0.2:
+		var jerk := (local_dir - prev_move_dir).length()
+		if jerk > 0.6:
+			gain("turn_jerk", jerk - 0.6)
+	prev_move_dir = local_dir
 	agent.requested_movement = to_world(local_dir)
 	agent.sprint_intent = a2 > 0.0
+
+
+func update_pinning(pos: Vector2) -> void:
+	var y: float = agent.global_position.y
+	var is_pinned := false
+	for other in world.perceivable(self):
+		if other == self or other.dormant or other.retired:
+			continue
+		if absf(other.agent.global_position.y - y) > agent.HALF_HEIGHT * 1.5:
+			continue
+		if other.agent.plane_position().distance_to(pos) <= agent.PIN_RADIUS:
+			is_pinned = true
+			break
+	if is_pinned and not agent.pinned:
+		agent.crush_incidents += 1
+		world.crush_incidents += 1
+		gain("pinned")
+	agent.pinned = is_pinned
+
+
+func apply_memory_loss(state: PackedFloat32Array, adr: float, hidden_size: int) -> PackedFloat32Array:
+	if world == null or not world.memory_loss_enabled or adr <= 0.55 or state.is_empty():
+		return state
+	var panic := clampf((adr - 0.55) / 0.45, 0.0, 1.0) * clampf(world.memory_loss_strength, 0.0, 1.0)
+	if panic <= 0.001:
+		return state
+	var out := state.duplicate()
+	var hebb_keep := clampf(1.0 - 0.5 * panic, 0.25, 1.0)
+	var noise_amp := 0.08 * panic
+	var h_end := mini(hidden_size, out.size())
+	for i in h_end:
+		out[i] = clampf(out[i] + world.rng.randf_range(-noise_amp, noise_amp), -1.0, 1.0)
+	for i in range(h_end, out.size()):
+		out[i] = clampf(out[i] * hebb_keep + world.rng.randf_range(-noise_amp, noise_amp), -1.0, 1.0)
+	if panic > 0.25 and not discovered_blocked.is_empty() and world.rng.randf() < 0.04 * panic:
+		var keys := discovered_blocked.keys()
+		discovered_blocked.erase(keys[0])
+	return out
+
+
+func set_player_action(world_move: Vector2, want_sprint: bool) -> void:
+	if retired or dormant:
+		agent.requested_movement = Vector2.ZERO
+		agent.sprint_intent = false
+		return
+	if not begin_decision():
+		agent.requested_movement = Vector2.ZERO
+		agent.sprint_intent = false
+		return
+	var clamped := world_move.limit_length(1.0)
+	var loc := world_to_local(clamped)
+	prev_action = [loc.x, loc.y, 1.0 if want_sprint else -1.0]
+	agent.requested_movement = clamped
+	agent.sprint_intent = want_sprint
 
 
 func policy_action(policy) -> Array:
@@ -1199,7 +1394,19 @@ func policy_action(policy) -> Array:
 		if policy_state.is_empty():
 			policy_state = policy.initial_state()
 		var res: Dictionary = policy.step(obs, policy_state)
-		policy_state = res["state"]
+		var next_st: PackedFloat32Array = res["state"]
+		policy_state = apply_memory_loss(next_st, agent.adrenaline, policy.hidden_size)
+		last_attention_links.clear()
+		var attn_w: PackedFloat32Array = policy.get_last_attention_weights()
+		var lim: int = mini(attn_w.size(), mini(entity_targets.size(), ENTITY_SLOTS))
+		for ai in lim:
+			var w := float(attn_w[ai])
+			if w > 0.01:
+				var tgt: Array = entity_targets[ai]
+				last_attention_links.append([float(tgt[0]), float(tgt[1]), float(tgt[2]), w, int(tgt[3])])
+		last_attention_links.sort_custom(func(a, b): return a[3] > b[3])
+		if last_attention_links.size() > 5:
+			last_attention_links.resize(5)
 		return res["action"]
 	return policy.act(obs)
 

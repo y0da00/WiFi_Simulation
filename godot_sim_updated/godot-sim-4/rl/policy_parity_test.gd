@@ -13,6 +13,14 @@ func parse_args() -> Dictionary:
 	return result
 
 
+func _pack_state(st: PackedFloat32Array) -> Array:
+	var arr := []
+	arr.resize(st.size())
+	for i in st.size():
+		arr[i] = float(st[i])
+	return arr
+
+
 func _initialize() -> void:
 	var args := parse_args()
 	var policy_path := str(args.get("policy", ""))
@@ -38,22 +46,39 @@ func _initialize() -> void:
 		return
 	var out_cases := []
 	for c in parsed["cases"]:
-		var state: PackedFloat32Array = policy.initial_state()
-		var actions := []
+		var st_nat: PackedFloat32Array = policy.initial_state()
+		var st_gd: PackedFloat32Array = policy.initial_state()
+		var nat_actions := []
+		var nat_attns := []
+		var gd_actions := []
+		var gd_attns := []
 		for step_obs in c["steps"]:
-			var res: Dictionary = policy.step(step_obs, state)
-			state = res["state"]
-			actions.append(res["action"])
-		var final_state := []
-		final_state.resize(state.size())
-		for si in state.size():
-			final_state[si] = float(state[si])
-		out_cases.append({"actions": actions, "final_state": final_state})
+			var res_n: Dictionary = policy.step(step_obs, st_nat)
+			st_nat = res_n["state"]
+			nat_actions.append(res_n["action"])
+			nat_attns.append(_pack_state(policy.get_last_attention_weights()))
+			var res_g: Dictionary = policy.step_gdscript(step_obs, st_gd)
+			st_gd = res_g["state"]
+			gd_actions.append(res_g["action"])
+			gd_attns.append(_pack_state(policy.get_last_attention_weights()))
+		out_cases.append({
+			"actions": nat_actions,
+			"final_state": _pack_state(st_nat),
+			"attentions": nat_attns,
+			"gd_actions": gd_actions,
+			"gd_final_state": _pack_state(st_gd),
+			"gd_attentions": gd_attns,
+		})
 	var file := FileAccess.open(out_path, FileAccess.WRITE)
 	if file == null:
 		push_error("Could not write output file %s" % out_path)
 		quit(1)
 		return
-	file.store_string(JSON.stringify({"cases": out_cases}))
+	file.store_string(JSON.stringify({
+		"using_native": policy.uses_native(),
+		"has_plasticity": policy.has_plasticity(),
+		"has_attention": policy.has_attention(),
+		"cases": out_cases,
+	}))
 	file.close()
 	quit(0)
