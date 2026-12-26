@@ -21,6 +21,9 @@ from rl_arch import (
     ENTITY_FEATURES,
     HIDDEN,
     OBS_SIZE,
+    ATTN_HEADS,
+    ATTN_HEAD_DIM,
+    ATTN_SCALE,
     PHI_DIM,
     PLASTIC_DIM,
     PLASTIC_H_MAX,
@@ -162,7 +165,6 @@ def test_plasticity_dynamics():
         fail("adrenaline did not modulate fast-weight evolution")
     if float((mean_high - mean_low).abs().max().item()) <= 1e-5:
         fail("adrenaline did not affect actor outputs")
-    # Verify done resets both GRU hidden and Hebbian fast weights to exact zero
     dones = torch.zeros(2, 6, device=device)
     dones[0, 5] = 1.0
     with torch.no_grad():
@@ -171,7 +173,23 @@ def test_plasticity_dynamics():
         fail("done did not reset both GRU hidden state and Hebbian fast weights to zero")
     if float(state_done[1, HIDDEN:].abs().max().item()) <= 1e-6:
         fail("non-done element had its fast weights zeroed")
-    print("PASS plasticity dynamics, adrenaline modulation, bounds, and done reset", flush=True)
+    obs_elderly = obs_low[:, :1, :].clone()
+    obs_elderly[:, :, 270] = 0.65
+    obs_elderly[:, :, 271] = 0.65
+    obs_elderly[:, :, 272] = 0.60
+    obs_elderly[:, :, 273] = 1.25
+    obs_athletic = obs_elderly.clone()
+    obs_athletic[:, :, 270] = 1.15
+    obs_athletic[:, :, 271] = 1.45
+    obs_athletic[:, :, 272] = 1.45
+    obs_athletic[:, :, 273] = 0.70
+    with torch.no_grad():
+        m_eld, _ = model.actor_sequence(obs_elderly, h0)
+        m_ath, _ = model.actor_sequence(obs_athletic, h0)
+    trait_diff = float((m_ath - m_eld).abs().max().item())
+    if trait_diff <= 1e-5:
+        fail(f"trait conditioning did not change policy output: diff={trait_diff}")
+    print(f"PASS plasticity dynamics, adrenaline modulation, bounds, done reset, and trait conditioning (diff={trait_diff:.4f})", flush=True)
 
 
 def sigmoid(x):
@@ -220,15 +238,31 @@ def numpy_features(payload, normed, raw):
     ent = tokens
     for layer in payload["entity"]["phi"]:
         ent = linear(ent, layer)
-    mask_f = mask.astype(np.float64)[..., None]
-    count = np.maximum(mask_f.sum(axis=1), 1.0)
-    mean = (ent * mask_f).sum(axis=1) / count
+    attn_spec = payload["entity"].get("attention")
+    none = ~np.any(mask, axis=1)
+    if attn_spec is not None:
+        b = ent.shape[0]
+        heads = int(attn_spec["heads"])
+        hdim = ent.shape[-1] // heads
+        q = np.asarray(attn_spec["query"], dtype=np.float64)
+        k = linear(ent, attn_spec["key"]).reshape(b, ENTITIES, heads, hdim)
+        v = linear(ent, attn_spec["value"]).reshape(b, ENTITIES, heads, hdim)
+        scores = (k * q[None, None, :, :]).sum(axis=-1) * (hdim ** -0.5)
+        scores = np.where(mask[:, :, None], scores, -1.0e9)
+        scores = scores - scores.max(axis=1, keepdims=True)
+        exps = np.where(mask[:, :, None], np.exp(scores), 0.0)
+        denom = np.maximum(exps.sum(axis=1, keepdims=True), 1e-30)
+        w = np.where(none[:, None, None], 0.0, exps / denom)
+        first_pool = (w[:, :, :, None] * v).sum(axis=1).reshape(b, ent.shape[-1])
+    else:
+        mask_f = mask.astype(np.float64)[..., None]
+        count = np.maximum(mask_f.sum(axis=1), 1.0)
+        first_pool = (ent * mask_f).sum(axis=1) / count
+        first_pool[none] = 0.0
     filled = np.where(mask[..., None], ent, -1.0e9)
     maxv = filled.max(axis=1)
-    none = ~np.any(mask, axis=1)
-    mean[none] = 0.0
     maxv[none] = 0.0
-    pooled = np.concatenate([mean, maxv], axis=-1)
+    pooled = np.concatenate([first_pool, maxv], axis=-1)
     ent = linear(pooled, payload["entity"]["rho"])
     proprio = normed[:, 252:252 + PROPRIO]
     return np.concatenate([geo, ent, proprio], axis=-1)
@@ -327,6 +361,15 @@ def assert_json_contract(payload):
         fail("phi1 shape")
     if np.asarray(payload["entity"]["phi"][1]["weight"]).shape != (PHI_DIM, PHI_DIM):
         fail("phi2 shape")
+    attn = payload["entity"].get("attention")
+    if not isinstance(attn, dict) or int(attn.get("heads", -1)) != ATTN_HEADS:
+        fail("entity attention metadata")
+    if np.asarray(attn["query"]).shape != (ATTN_HEADS, ATTN_HEAD_DIM):
+        fail("entity attention query shape")
+    if np.asarray(attn["key"]["weight"]).shape != (PHI_DIM, PHI_DIM):
+        fail("entity attention key shape")
+    if np.asarray(attn["value"]["weight"]).shape != (PHI_DIM, PHI_DIM):
+        fail("entity attention value shape")
     if np.asarray(payload["entity"]["rho"]["weight"]).shape != (64, PHI_DIM * 2):
         fail("rho shape")
     core = payload["core"]
@@ -495,11 +538,13 @@ def torch_case_rollout(model, steps):
     obs = torch.tensor(steps, dtype=torch.float32)
     hidden = torch.zeros(1, ACTOR_STATE_SIZE)
     actions = []
+    attns = []
     with torch.no_grad():
         for row in obs:
             mean, hidden = model.actor_step(row.unsqueeze(0), hidden)
             actions.append(mean.clamp(-1.0, 1.0).squeeze(0).tolist())
-    return actions, hidden.squeeze(0).tolist()
+            attns.append(model.actor_ent.last_attention_weights.squeeze(0).tolist())
+    return actions, hidden.squeeze(0).tolist(), attns
 
 
 def test_godot_parity():
@@ -525,18 +570,19 @@ def test_godot_parity():
         cases = []
         expected_actions = []
         expected_states = []
+        expected_attns = []
         for index in range(3):
             steps = rng.normal(scale=0.5, size=(6, OBS_SIZE)).astype(np.float64)
             steps[:, 120:252] = 0
             if index == 1:
                 steps[:, 120:252:11] = 1
                 steps[:, 121:252:11] = rng.normal(scale=0.2, size=(6, ENTITIES))
-            # Vary adrenaline across steps to exercise neuromodulated fast weights
             steps[:, ADRENALINE_INDEX] = np.linspace(0.05, 0.95, 6) if index != 2 else np.array([0.9, 0.8, 0.2, 0.1, 0.95, 0.5])
             cases.append({"steps": steps.tolist()})
-            acts, final_state = torch_case_rollout(loaded, steps.tolist())
+            acts, final_state, attns = torch_case_rollout(loaded, steps.tolist())
             expected_actions.append(acts)
             expected_states.append(final_state)
+            expected_attns.append(attns)
         with open(cases_path, "w") as handle:
             json.dump({"cases": cases}, handle)
         cmd = [
@@ -560,30 +606,75 @@ def test_godot_parity():
             fail(f"godot parity failed (rc={proc.returncode}):\n{text[-4000:]}")
         with open(out_path, "r") as handle:
             produced = json.load(handle)
+        if not produced.get("using_native", False):
+            fail("godot did NOT use C++ GDExtension native path for plastic+attention model!")
+        if not produced.get("has_plasticity", False) or not produced.get("has_attention", False):
+            fail("godot did not detect plasticity and attention on exported model")
         worst_act = 0.0
         worst_state = 0.0
+        worst_attn = 0.0
+        worst_gd_act = 0.0
+        worst_gd_state = 0.0
+        worst_gd_attn = 0.0
         got_cases = produced.get("cases", [])
         if len(got_cases) != len(expected_actions):
             fail(f"godot returned {len(got_cases)} cases, expected {len(expected_actions)}")
-        for case_index, (case, want_acts, want_state) in enumerate(zip(got_cases, expected_actions, expected_states)):
+        for case_index, (case, want_acts, want_state, want_attns) in enumerate(zip(got_cases, expected_actions, expected_states, expected_attns)):
             got = case.get("actions", [])
+            got_gd = case.get("gd_actions", [])
+            got_att = case.get("attentions", [])
+            got_gd_att = case.get("gd_attentions", [])
             if len(got) != len(want_acts):
                 fail(f"godot case {case_index} has {len(got)} actions, expected {len(want_acts)}")
             for step_index, (got_action, want_action) in enumerate(zip(got, want_acts)):
                 err = float(np.max(np.abs(np.asarray(got_action, dtype=np.float64) - np.asarray(want_action))))
                 worst_act = max(worst_act, err)
-                if err >= 1e-4:
-                    fail(f"godot parity case {case_index} step {step_index} action abs err {err}")
+                if err >= 1e-5:
+                    fail(f"C++ parity case {case_index} step {step_index} action abs err {err}")
+                err_g = float(np.max(np.abs(np.asarray(got_gd[step_index], dtype=np.float64) - np.asarray(want_action))))
+                worst_gd_act = max(worst_gd_act, err_g)
+                if err_g >= 1e-5:
+                    fail(f"GDScript parity case {case_index} step {step_index} action abs err {err_g}")
+                err_a = float(np.max(np.abs(np.asarray(got_att[step_index], dtype=np.float64) - np.asarray(want_attns[step_index]))))
+                worst_attn = max(worst_attn, err_a)
+                if err_a >= 1e-5:
+                    fail(f"C++ attention parity case {case_index} step {step_index} abs err {err_a}")
+                err_ga = float(np.max(np.abs(np.asarray(got_gd_att[step_index], dtype=np.float64) - np.asarray(want_attns[step_index]))))
+                worst_gd_attn = max(worst_gd_attn, err_ga)
+                if err_ga >= 1e-5:
+                    fail(f"GDScript attention parity case {case_index} step {step_index} abs err {err_ga}")
             if "final_state" in case:
                 got_state = np.asarray(case["final_state"], dtype=np.float64)
                 want_s = np.asarray(want_state, dtype=np.float64)
+                got_gd_s = np.asarray(case["gd_final_state"], dtype=np.float64)
+                err_gs = float(np.max(np.abs(got_gd_s - want_s)))
+                worst_gd_state = max(worst_gd_state, err_gs)
+                if err_gs >= 1e-5:
+                    fail(f"GDScript state parity case {case_index} abs err {err_gs}")
                 if got_state.shape != want_s.shape:
                     fail(f"godot case {case_index} state shape {got_state.shape} != {want_s.shape}")
                 s_err = float(np.max(np.abs(got_state - want_s)))
                 worst_state = max(worst_state, s_err)
                 if s_err >= 1e-4:
                     fail(f"godot parity case {case_index} final_state abs err {s_err}")
-        print(f"PASS godot parity max abs action {worst_act:.3e} state {worst_state:.3e}", flush=True)
+        print(f"PASS 3-way parity (C++ native=True): C++ act={worst_act:.3e} state={worst_state:.3e} attn={worst_attn:.3e} | GDScript act={worst_gd_act:.3e} state={worst_gd_state:.3e} attn={worst_gd_attn:.3e}", flush=True)
+        legacy_v5 = "/home/anton/Desktop/trained_agent_v5.json"
+        if os.path.isfile(legacy_v5):
+            leg_cases = os.path.join(tmp, "leg_cases.json")
+            leg_out = os.path.join(tmp, "leg_out.json")
+            with open(leg_cases, "w") as h:
+                json.dump({"cases": [{"steps": [rng.normal(scale=0.3, size=270).tolist()]}]}, h)
+            rc = subprocess.run(
+                [GODOT, "--headless", "--path", PROJECT, "--script", "res://rl/policy_parity_test.gd", "--", f"--policy={legacy_v5}", f"--cases={leg_cases}", f"--out={leg_out}"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if rc.returncode != 0 or not os.path.isfile(leg_out):
+                fail(f"legacy v5 load failed: {rc.stderr[-1000:]}")
+            with open(leg_out, "r") as h:
+                lp = json.load(h)
+            if not lp.get("using_native", False):
+                fail("legacy v5 did not use native C++")
+            print("PASS backward compatibility loading /home/anton/Desktop/trained_agent_v5.json (270-dim, native=True)", flush=True)
 
 
 def test_gae_and_packing():

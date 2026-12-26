@@ -6,6 +6,7 @@ from collections import deque
 
 import numpy as np
 import torch
+import torch.nn as nn
 from godot_rl.core.godot_env import GodotEnv
 from godot_rl.wrappers.stable_baselines_wrapper import StableBaselinesGodotEnv
 from torch.utils.tensorboard import SummaryWriter
@@ -300,6 +301,68 @@ def explained_variance(returns, values, active):
     return float((1.0 - torch.var(err, unbiased=False) / (var_y + 1e-8)).item())
 
 
+class RNDCuriosity(nn.Module):
+    def __init__(self, obs_size, embed_dim=32, lr=1e-3):
+        super().__init__()
+        self.target = nn.Sequential(
+            nn.Linear(obs_size, 64),
+            nn.ReLU(),
+            nn.Linear(64, embed_dim),
+        )
+        self.predictor = nn.Sequential(
+            nn.Linear(obs_size, 64),
+            nn.ReLU(),
+            nn.Linear(64, 64),
+            nn.ReLU(),
+            nn.Linear(64, embed_dim),
+        )
+        for p in self.target.parameters():
+            p.requires_grad_(False)
+        self.optimizer = torch.optim.Adam(self.predictor.parameters(), lr=lr)
+        self.register_buffer("err_mean", torch.tensor(0.0))
+        self.register_buffer("err_var", torch.tensor(1.0))
+        self.register_buffer("err_count", torch.tensor(1e-4))
+
+    @torch.no_grad()
+    def bonus(self, norm_obs):
+        t = self.target(norm_obs)
+        p = self.predictor(norm_obs)
+        err = (p - t).pow(2).mean(dim=-1)
+        std = torch.sqrt(self.err_var.clamp(min=1e-6))
+        return (err / std).clamp(0.0, 2.0)
+
+    def update(self, norm_obs, active_mask=None):
+        flat = norm_obs.detach().reshape(-1, norm_obs.shape[-1])
+        if active_mask is not None:
+            keep = active_mask.reshape(-1) > 0.5
+            if int(keep.sum().item()) == 0:
+                return 0.0
+            flat = flat[keep]
+        if flat.shape[0] == 0:
+            return 0.0
+        with torch.no_grad():
+            t = self.target(flat)
+        p = self.predictor(flat)
+        per_sample = (p - t).pow(2).mean(dim=-1)
+        loss = per_sample.mean()
+        self.optimizer.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.predictor.parameters(), 1.0)
+        self.optimizer.step()
+        with torch.no_grad():
+            vals = per_sample.detach()
+            b_mean = vals.mean()
+            b_var = vals.var(unbiased=False)
+            b_cnt = float(vals.numel())
+            total = self.err_count + b_cnt
+            delta = b_mean - self.err_mean
+            self.err_mean.copy_(self.err_mean + delta * b_cnt / total)
+            m2 = self.err_var * self.err_count + b_var * b_cnt + delta.pow(2) * self.err_count * b_cnt / total
+            self.err_var.copy_((m2 / total).clamp(min=1e-6))
+            self.err_count.fill_(min(float(total), 100000.0))
+        return float(loss.item())
+
+
 class EvacStats:
     def __init__(self):
         self.results = deque(maxlen=500)
@@ -313,6 +376,9 @@ class EvacStats:
         self.multifloor = False
         self.active_fraction = 0.0
         self.active_count = 0
+        self.last_extrinsic_mean = 0.0
+        self.last_curiosity_mean = 0.0
+        self.last_curiosity_loss = 0.0
         self.slot_count = 0
         self.last_infos = []
 
@@ -401,16 +467,17 @@ class EvacStats:
                 f"upper-floor-start exits {upper}  on stairs now {riders}"
             )
         reshuffle = f"  reshuffles {self.reshuffles}" if self.reshuffles else ""
+        curiosity_txt = f"  ext_rew {self.last_extrinsic_mean:.4f}  int_curiosity {self.last_curiosity_mean:.4f}  rnd_loss {self.last_curiosity_loss:.4f}"
         return (
             f"[evac] steps {timesteps}  episodes {self.episodes}  exits {self.exits}  "
             f"recent success {rate:.0%} ({by_knowledge})  stumbles/ep {stumble_avg:.2f}  "
             f"active {self.active_count}/{self.slot_count}  "
             f"curriculum {min(levels, default=0)}-{max(levels, default=0)}/{top}  {sps:.0f} steps/s"
-            f"{reshuffle}{floors}"
+            f"{curiosity_txt}{reshuffle}{floors}"
         )
 
 
-def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len, stats):
+def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len, stats, curiosity=None, curiosity_coef=0.0):
     device = obs.device
     n_env = obs.shape[0]
     obs_buf = []
@@ -419,6 +486,9 @@ def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len
     logp_buf = []
     value_buf = []
     reward_buf = []
+    ext_rew_sum = 0.0
+    int_rew_sum = 0.0
+    rew_steps = 0
     done_buf = []
     h_actor_buf = []
     h_critic_buf = []
@@ -447,7 +517,17 @@ def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len
         action_buf.append(raw.detach())
         logp_buf.append(logp.detach())
         value_buf.append(value.detach())
-        reward_buf.append(torch.as_tensor(reward_np, device=device))
+        ext_t = torch.as_tensor(reward_np, device=device)
+        if curiosity is not None and curiosity_coef > 0.0:
+            active_f = (critic[:, 0] > 0.5).to(dtype=obs.dtype)
+            int_t = curiosity.bonus(model.obs_rms.normalize(next_obs)) * active_f
+            total_rew = ext_t + float(curiosity_coef) * int_t
+            int_rew_sum += float(int_t.mean().item())
+        else:
+            total_rew = ext_t
+        ext_rew_sum += float(ext_t.mean().item())
+        rew_steps += 1
+        reward_buf.append(total_rew)
         done_buf.append(done_t)
         h_actor = h_actor_new.detach() * (1.0 - done_t).unsqueeze(-1)
         h_critic = h_critic_new.detach() * (1.0 - done_t).unsqueeze(-1)
@@ -477,6 +557,8 @@ def collect_rollout(env, model, obs, critic, h_actor, h_critic, n_steps, seq_len
         "raw_obs": obs_t,
         "raw_critic": critic_t,
         "raw_active": active,
+        "extrinsic_mean": ext_rew_sum / max(rew_steps, 1),
+        "curiosity_mean": int_rew_sum / max(rew_steps, 1),
     }
     return batch, obs, critic, h_actor, h_critic
 
@@ -571,6 +653,7 @@ def build_parser():
     parser.add_argument("--batch-size", type=int, default=4096)
     parser.add_argument("--lr", "--learning-rate", dest="lr", type=float, default=3e-4)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--curiosity-coef", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=0)
     return parser
 
@@ -637,6 +720,7 @@ def train_loop(env, model, optimizer, args, writer, timesteps, on_ready=None):
         on_ready()
     h_actor, h_critic = model.initial_hidden(env.num_envs, device=device)
     stats = EvacStats()
+    curiosity = RNDCuriosity(OBS_SIZE).to(device) if args.curiosity_coef > 0.0 else None
     started = time.monotonic()
     start_steps = timesteps
     limit = args.minutes * 60.0 if args.minutes is not None and args.minutes > 0 else None
@@ -650,6 +734,7 @@ def train_loop(env, model, optimizer, args, writer, timesteps, on_ready=None):
             break
         batch, obs, critic, h_actor, h_critic = collect_rollout(
             env, model, obs, critic, h_actor, h_critic, args.n_steps, args.seq_len, stats,
+            curiosity=curiosity, curiosity_coef=args.curiosity_coef,
         )
         metrics = ppo_update(
             model, optimizer,
@@ -657,12 +742,19 @@ def train_loop(env, model, optimizer, args, writer, timesteps, on_ready=None):
             batch["returns"], batch["advantages"], batch["dones"], batch["h_actor"], batch["h_critic"],
             epochs=EPOCHS, minibatch_size=minibatch,
         )
+        rnd_loss = curiosity.update(model.obs_rms.normalize(batch["raw_obs"]), batch["raw_active"]) if curiosity is not None else 0.0
+        stats.last_extrinsic_mean = batch["extrinsic_mean"]
+        stats.last_curiosity_mean = batch["curiosity_mean"]
+        stats.last_curiosity_loss = rnd_loss
         apply_normalizer_update(model, batch)
         timesteps += env.num_envs * args.n_steps
         if writer is not None:
             for key, value in metrics.items():
                 writer.add_scalar(f"train/{key}", value, timesteps)
             writer.add_scalar("train/learning_rate", optimizer.param_groups[0]["lr"], timesteps)
+            writer.add_scalar("train/extrinsic_reward", stats.last_extrinsic_mean, timesteps)
+            writer.add_scalar("train/curiosity_reward", stats.last_curiosity_mean, timesteps)
+            writer.add_scalar("train/curiosity_loss", stats.last_curiosity_loss, timesteps)
             stats.log(writer, timesteps)
             writer.flush()
         if timesteps >= next_report:
@@ -674,6 +766,7 @@ def train_loop(env, model, optimizer, args, writer, timesteps, on_ready=None):
                 model, optimizer, timesteps, args.save, args.checkpoint_dir, timesteps,
             )
             print(f"checkpoint at {timesteps} steps -> {args.save} and {json_path}", flush=True)
+    print(stats.line(timesteps, started, start_steps), flush=True)
     return timesteps
 
 

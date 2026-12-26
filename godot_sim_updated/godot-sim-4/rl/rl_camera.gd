@@ -14,6 +14,20 @@ const TOP_DOWN_PITCH = -89.9
 const FLY_SPEED = 4.0
 const FAST_FACTOR = 4.0
 const FOLLOW_SMOOTHING = 8.0
+const FP_LOOK_SENSITIVITY = 0.12
+const FP_PITCH_LIMIT = 80.0
+const FP_SMOOTHING = 14.0
+const FP_SNAP_DISTANCE = 3.0
+const AGENT_HALF_HEIGHT = 0.9
+const BLEND_SECONDS = 0.45
+const EXIT_FP_DISTANCE = 6.0
+const EXIT_FP_PITCH = -28.0
+const SHAKE_DECAY = 0.85
+const SHAKE_MAX_OFFSET = 0.32
+const SHAKE_MAX_ROLL = 2.6
+const SHAKE_MAX_TILT = 1.8
+const SHAKE_FREQ = 17.0
+const SHAKE_FP_SCALE = 0.45
 
 var pivot := Vector3.ZERO
 var yaw := 30.0
@@ -22,6 +36,15 @@ var distance := 20.0
 var target: Node3D
 var following := true
 var top_down := false
+var first_person := false
+var fp_eye_height := 1.55
+var fp_yaw := 0.0
+var fp_pitch := 0.0
+var fp_eye := Vector3.ZERO
+var fp_has_eye := false
+var blend_from := Transform3D.IDENTITY
+var blend_left := 0.0
+var ws_blocked: Callable
 var orbiting := false
 var panning := false
 var left_down := false
@@ -34,6 +57,11 @@ var input_enabled := true
 var block_ws := false
 var home := {}
 var last_tick := 0
+var trauma := 0.0
+var trauma_floor := 0.0
+var shake_time := 0.0
+var shake_offset := Vector3.ZERO
+var shake_rot := Vector3.ZERO
 
 
 func _ready() -> void:
@@ -46,6 +74,42 @@ func _ready() -> void:
 func set_home(area: Rect2, y: float) -> void:
 	home = {"pivot": Vector3(area.get_center().x, y, area.get_center().y), "yaw": 30.0, "pitch": -60.0,
 		"distance": clamp(max(area.size.x, area.size.y) * 1.1, 8.0, MAX_DISTANCE)}
+
+
+func add_trauma(amount: float) -> void:
+	if is_finite(amount) and amount > 0.0:
+		trauma = clampf(trauma + amount, 0.0, 1.0)
+
+
+func hold_trauma(amount: float) -> void:
+	if is_finite(amount):
+		trauma_floor = clampf(amount, 0.0, 1.0)
+		trauma = maxf(trauma, trauma_floor)
+
+
+func shake_strength() -> float:
+	return trauma * trauma
+
+
+func update_shake(dt: float) -> void:
+	if trauma_floor > 0.0:
+		trauma = maxf(trauma, trauma_floor)
+		trauma_floor = maxf(trauma_floor - SHAKE_DECAY * dt * 2.0, 0.0)
+	if trauma <= 0.0:
+		trauma = 0.0
+		shake_offset = Vector3.ZERO
+		shake_rot = Vector3.ZERO
+		return
+	shake_time += dt
+	var k := shake_strength() * (SHAKE_FP_SCALE if first_person else 1.0)
+	var t := shake_time * SHAKE_FREQ
+	var amp := SHAKE_MAX_OFFSET * maxf(1.0, distance * 0.06) if not first_person else SHAKE_MAX_OFFSET
+	shake_offset = Vector3(sin(t * 1.0) * 0.6 + sin(t * 2.31) * 0.4, sin(t * 1.37 + 1.1) * 0.6 + sin(t * 2.83) * 0.4, sin(t * 1.13 + 2.3) * 0.6 + sin(t * 2.57 + 0.7) * 0.4) * (amp * k)
+	shake_rot = Vector3(deg_to_rad(SHAKE_MAX_TILT) * sin(t * 1.21 + 0.4), deg_to_rad(SHAKE_MAX_TILT) * sin(t * 0.93 + 1.9), deg_to_rad(SHAKE_MAX_ROLL) * sin(t * 1.53 + 2.7)) * k
+	trauma = maxf(trauma - SHAKE_DECAY * dt, 0.0)
+	if trauma <= 0.0:
+		shake_offset = Vector3.ZERO
+		shake_rot = Vector3.ZERO
 
 
 func reset_view() -> void:
@@ -90,9 +154,90 @@ func typing() -> bool:
 	return get_viewport().gui_get_focus_owner() != null
 
 
+func fp_eye_target() -> Vector3:
+	return target.global_position + Vector3(0.0, fp_eye_height - AGENT_HALF_HEIGHT, 0.0)
+
+
+func fp_basis() -> Basis:
+	return Basis.from_euler(Vector3(deg_to_rad(fp_pitch), deg_to_rad(fp_yaw), 0.0))
+
+
+func fp_look(relative: Vector2) -> void:
+	fp_yaw = wrapf(fp_yaw - relative.x * FP_LOOK_SENSITIVITY, -180.0, 180.0)
+	fp_pitch = clampf(fp_pitch - relative.y * FP_LOOK_SENSITIVITY, -FP_PITCH_LIMIT, FP_PITCH_LIMIT)
+
+
+func fp_forward() -> Vector2:
+	return Vector2(-sin(deg_to_rad(fp_yaw)), -cos(deg_to_rad(fp_yaw)))
+
+
+func fp_right() -> Vector2:
+	return Vector2(cos(deg_to_rad(fp_yaw)), -sin(deg_to_rad(fp_yaw)))
+
+
+func update_fp_eye(dt: float) -> void:
+	if not is_instance_valid(target):
+		return
+	var want := fp_eye_target()
+	if not fp_has_eye or fp_eye.distance_to(want) > FP_SNAP_DISTANCE:
+		fp_eye = want
+		fp_has_eye = true
+		return
+	fp_eye = fp_eye.lerp(want, 1.0 - exp(-FP_SMOOTHING * dt))
+
+
+func begin_blend() -> void:
+	if is_inside_tree():
+		blend_from = global_transform
+		blend_left = BLEND_SECONDS
+
+
+func enter_first_person(node: Node3D, yaw_deg: float) -> void:
+	begin_blend()
+	target = node
+	following = true
+	first_person = true
+	top_down = false
+	orbiting = false
+	panning = false
+	left_down = false
+	left_dragging = false
+	fp_yaw = wrapf(yaw_deg, -180.0, 180.0)
+	fp_pitch = 0.0
+	fp_has_eye = false
+
+
+func leave_first_person() -> void:
+	if not first_person:
+		return
+	begin_blend()
+	first_person = false
+	fp_has_eye = false
+	yaw = fp_yaw
+	pitch = EXIT_FP_PITCH
+	distance = EXIT_FP_DISTANCE
+	top_down = false
+	if is_instance_valid(target):
+		pivot = target.global_position
+		following = true
+
+
 func apply_transform() -> void:
-	var b = view_basis()
-	global_transform = Transform3D(b, pivot + b.z * distance)
+	var want := Transform3D.IDENTITY
+	if first_person and is_instance_valid(target):
+		if not fp_has_eye:
+			fp_eye = fp_eye_target()
+			fp_has_eye = true
+		want = Transform3D(fp_basis(), fp_eye)
+	else:
+		var b = view_basis()
+		want = Transform3D(b, pivot + b.z * distance)
+	if blend_left > 0.0:
+		var w := clampf(1.0 - blend_left / BLEND_SECONDS, 0.0, 1.0)
+		want = blend_from.interpolate_with(want, w * w * (3.0 - 2.0 * w))
+	if shake_offset != Vector3.ZERO or shake_rot != Vector3.ZERO:
+		want = Transform3D(want.basis * Basis.from_euler(shake_rot), want.origin + want.basis * shake_offset)
+	global_transform = want
 
 
 func plane_hit(screen: Vector2, y: float):
@@ -107,6 +252,7 @@ func plane_hit(screen: Vector2, y: float):
 
 
 func pan_world(from_screen: Vector2, to_screen: Vector2) -> void:
+	blend_left = 0.0
 	apply_transform()
 	var p0 = plane_hit(from_screen, pivot.y)
 	var p1 = plane_hit(to_screen, pivot.y)
@@ -135,9 +281,9 @@ func _process(_delta: float) -> void:
 	if (orbiting or panning) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 		orbiting = false
 		panning = false
-	if input_enabled and not typing() and not Input.is_key_pressed(KEY_CTRL):
+	if input_enabled and not first_person and not typing() and not Input.is_key_pressed(KEY_CTRL):
 		var move = Vector3.ZERO
-		if not block_ws:
+		if not block_ws and not (ws_blocked.is_valid() and bool(ws_blocked.call())):
 			if Input.is_physical_key_pressed(KEY_W):
 				move += flat_forward()
 			if Input.is_physical_key_pressed(KEY_S):
@@ -156,6 +302,11 @@ func _process(_delta: float) -> void:
 			following = false
 	if following and is_instance_valid(target):
 		pivot = pivot.lerp(target.global_position, clamp(FOLLOW_SMOOTHING * dt, 0.0, 1.0))
+	if first_person:
+		update_fp_eye(dt)
+	if blend_left > 0.0:
+		blend_left = maxf(blend_left - dt, 0.0)
+	update_shake(dt)
 	apply_transform()
 
 
@@ -169,6 +320,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
+				if first_person:
+					left_down = false
+					left_dragging = false
+					return
 				if event.pressed:
 					if orbiting or panning:
 						return
@@ -204,6 +359,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			MOUSE_BUTTON_WHEEL_DOWN when event.pressed:
 				distance = clamp(distance / ZOOM_FACTOR, MIN_DISTANCE, MAX_DISTANCE)
 	elif event is InputEventMouseMotion:
+		if first_person:
+			if orbiting or Input.get_mouse_mode() == Input.MOUSE_MODE_CAPTURED:
+				fp_look(event.relative)
+			return
 		if orbiting:
 			yaw -= event.relative.x * ORBIT_SPEED
 			if not top_down:

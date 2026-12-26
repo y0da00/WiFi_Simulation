@@ -79,7 +79,12 @@ func clean_object(raw) -> Dictionary:
 	var id = str(raw.get("id", "")).strip_edges().left(40)
 	if id == "":
 		return {}
-	return {"id": "sim:" + id, "size": size, "pos": pos, "rot": float(rot)}
+	var kind := str(raw.get("kind", "box"))
+	if not kind in ["box", "table", "chair", "lamp", "exit_sign", "custom_glb"]:
+		kind = "box"
+	var dir = raw.get("dir", Vector2.ZERO)
+	var clean_dir: Vector2 = dir if dir is Vector2 and dir.is_finite() else Vector2.ZERO
+	return {"id": "sim:" + id, "kind": kind, "size": size, "pos": pos, "rot": float(rot), "dir": clean_dir}
 
 
 func start(peer: int, options: Dictionary) -> void:
@@ -150,8 +155,13 @@ func command(peer: int, name: String, payload: Dictionary) -> void:
 			if o.is_empty() or (not s.private.has(o.id) and s.private.size() >= MAX_OBJECTS):
 				notify(peer, {"kind": "error", "message": "That object was rejected"})
 				return
+			var known: bool = s.private.has(o.id)
 			s.private[o.id] = o
-			push_objects(s)
+			if name == "object_update" and known and s.stream != null and s.sent_mark != -1:
+				s.sent_mark = hash(var_to_str(objects_for(s)))
+				send(s, {"type": "object_update", "object": o})
+			else:
+				push_objects(s)
 		"object_remove":
 			s.private.erase("sim:" + str(payload.get("id", "")))
 			push_objects(s)
@@ -161,8 +171,67 @@ func command(peer: int, name: String, payload: Dictionary) -> void:
 		"follow_scene":
 			s.follow_scene = bool(payload.get("value", true))
 			push_objects(s)
+		"toggle_exit":
+			send(s, {"type": "toggle_exit", "index": int(payload.get("index", -1))})
+		"set_blocked_exits":
+			send(s, {"type": "set_blocked_exits", "indices": payload.get("indices", [])})
+		"spawn_per_floor":
+			send(s, {"type": "spawn_per_floor", "counts": payload.get("counts", {}), "replace": bool(payload.get("replace", true))})
+		"set_knowledge_split":
+			send(s, {"type": "set_knowledge_split", "familiar": float(payload.get("familiar", 0.14)), "partial": float(payload.get("partial", 0.85)), "unfamiliar": float(payload.get("unfamiliar", 0.01))})
+		"set_time_limit":
+			send(s, {"type": "set_time_limit", "value": float(payload.get("value", 0.0))})
+		"apply_preset":
+			send(s, {"type": "apply_preset", "name": str(payload.get("name", ""))})
+		"ignite_fire":
+			var at_f = payload.get("at", Vector2.INF)
+			send(s, {"type": "ignite_fire", "floor": int(payload.get("floor", 0)), "at": at_f if at_f is Vector2 and at_f.is_finite() else Vector2.INF})
+		"clear_fire":
+			send(s, {"type": "clear_fire"})
+		"select_attention":
+			send(s, {"type": "select_attention", "slot": int(payload.get("slot", -1))})
+		"set_memory_loss":
+			send(s, {"type": "set_memory_loss", "enabled": bool(payload.get("enabled", false)), "strength": float(payload.get("strength", 0.35))})
+		SimWire.MSG_HAZARD_QUAKE, SimWire.MSG_HAZARD_FLOOD, SimWire.MSG_HAZARD_BOMB, SimWire.MSG_HAZARD_THREAT, SimWire.MSG_HAZARD_CLEAR:
+			send(s, hazard_message(name, payload))
+		"player_control":
+			var pm = payload.get("move", Vector2.ZERO)
+			send(s, {"type": "player_control", "slot": int(payload.get("slot", -1)), "move": pm if pm is Vector2 and pm.is_finite() else Vector2.ZERO, "sprint": bool(payload.get("sprint", false))})
 		_:
 			notify(peer, {"kind": "error", "message": "Unknown simulation command %s" % name})
+
+
+static func hazard_point(raw):
+	if raw is Vector3 and raw.is_finite():
+		return raw
+	if raw is Vector2 and raw.is_finite():
+		return raw
+	return null
+
+
+static func finite_or(raw, fallback: float) -> float:
+	var v := float(raw) if (raw is float or raw is int) else fallback
+	return v if is_finite(v) else fallback
+
+
+static func hazard_message(name: String, payload: Dictionary) -> Dictionary:
+	match name:
+		SimWire.MSG_HAZARD_QUAKE:
+			return {"type": name, "intensity": clampf(finite_or(payload.get("intensity", 0.8), 0.8), 0.05, 1.5),
+				"duration": clampf(finite_or(payload.get("duration", 12.0), 12.0), 1.0, 120.0)}
+		SimWire.MSG_HAZARD_FLOOD:
+			var action := str(payload.get("action", "toggle"))
+			return {"type": name, "action": action if action in ["start", "stop", "toggle"] else "toggle",
+				"rate": clampf(finite_or(payload.get("rate", 0.12), 0.12), 0.01, 1.0),
+				"max_height": clampf(finite_or(payload.get("max_height", 3.0), 3.0), 0.2, 40.0)}
+		SimWire.MSG_HAZARD_BOMB:
+			return {"type": name, "at": hazard_point(payload.get("at")), "floor": clampi(int(finite_or(payload.get("floor", 0), 0.0)), 0, 99),
+				"radius": clampf(finite_or(payload.get("radius", 4.0), 4.0), 1.0, 12.0), "block_doors": bool(payload.get("block_doors", true))}
+		SimWire.MSG_HAZARD_THREAT:
+			var t_action := str(payload.get("action", "toggle"))
+			return {"type": name, "action": t_action if t_action in ["spawn", "clear", "toggle"] else "toggle",
+				"at": hazard_point(payload.get("at")), "floor": clampi(int(finite_or(payload.get("floor", 0), 0.0)), 0, 99)}
+	return {"type": SimWire.MSG_HAZARD_CLEAR}
 
 
 func send(s: Dictionary, message: Dictionary) -> void:
@@ -315,7 +384,7 @@ func handle(s: Dictionary, message: Dictionary) -> void:
 				main.sim_frame.rpc_id(s.peer, stats, message.get("agents", PackedFloat32Array()))
 		"error":
 			fail(s, str(message.get("message", "The simulation failed")))
-		"objects_applied", "probe", "notice", "drill":
+		"objects_applied", "probe", "notice", "drill", "exits_updated":
 			var info = message.duplicate()
 			info["kind"] = info["type"]
 			info.erase("type")

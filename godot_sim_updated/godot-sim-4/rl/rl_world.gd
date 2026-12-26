@@ -11,9 +11,11 @@ const ControllerScript = preload("res://rl/rl_controller.gd")
 const BuildingTransform = preload("res://rl/building_transform.gd")
 const SimLinkScript = preload("res://rl/sim_link.gd")
 const SimWire = preload("res://rl/sim_wire.gd")
+const FireGrid = preload("res://rl/fire_grid.gd")
+const HazardsR4 = preload("res://rl/hazards_r4.gd")
 
 const MAIN_SCENE = "res://node_3d.tscn"
-const DEFAULT_POLICY_NAMES = ["Desktop/trained_agent_v5.json", "Desktop/trained_agent_v4.json"]
+const DEFAULT_POLICY_NAMES = ["Projects/WiFi_Simulation_exp/trained_exp_r3_2h.json", "Desktop/trained_agent_v5.json", "Desktop/trained_agent_v4.json"]
 const POOL_ALL = ["res://buildings/1098.json", "res://buildings/2143.json", "res://buildings/6602.json", "res://server_data/draw/draw.json"]
 const WALL_BOTTOM = 0.05
 const WALL_TOP = 2.2
@@ -38,6 +40,13 @@ const EXIT_GREEN = Color(0.1, 0.95, 0.35)
 const BLOCKED_RED = Color(0.95, 0.12, 0.1)
 const SYNTH_STAIR_COLOR = Color(0.72, 0.66, 0.55)
 const CHAIN_STAIR_COLOR = Color(1.0, 0.75, 0.2, 0.35)
+const EXIT_SIGN_SIZE = Vector3(0.48, 0.24, 0.06)
+const EXIT_SIGN_FACE_SIZE = Vector3(0.44, 0.20, 0.064)
+const EXIT_SIGN_MOUNT = 2.25
+const EXIT_SIGN_FACE_ALBEDO = Color(0.06, 0.58, 0.18)
+const EXIT_SIGN_FACE_GLOW = Color(0.08, 0.72, 0.24)
+const EXIT_SIGN_LIGHT = Color(0.15, 0.95, 0.35)
+const EXIT_SIGN_TEXT_Z = 0.033
 const AGENT_COLORS = [Color(0.2, 0.75, 0.25), Color(0.25, 0.55, 0.95), Color(0.95, 0.55, 0.15), Color(0.8, 0.3, 0.85),
 	Color(0.15, 0.8, 0.8), Color(0.9, 0.25, 0.3), Color(0.6, 0.6, 0.2), Color(0.5, 0.35, 0.9)]
 
@@ -98,8 +107,24 @@ var sim_link
 var sim_time := 0.0
 var user_objects := []
 var object_root: Node3D
+var object_decor_root: Node3D
+var blocked_root: Node3D
+var exit_signs := []
+var knowledge_weights := [0.14, 0.85, 0.01]
+var escape_time_limit := 0.0
+var escape_timer := 0.0
+var escape_time_expired := false
+var fire_grid := FireGrid.new()
+var memory_loss_enabled := false
+var memory_loss_strength := 0.35
+var crush_incidents := 0
+var player_slot := -1
+var attention_slot := -1
+var player_move := Vector2.ZERO
+var player_sprint := false
 var perceive_buffer := []
 var stagger := true
+var hazards
 
 @onready var sync = $Sync
 
@@ -145,6 +170,13 @@ func read_world_args() -> void:
 	rotate_mode = str(args.get("rotate", "0")).to_lower()
 	mirror_mode = str(args.get("mirror", "0")).to_lower()
 	block_exits = flag_enabled("block_exits")
+	escape_time_limit = maxf(float(args.get("time_limit", "0")), 0.0)
+	memory_loss_enabled = flag_enabled("memory_loss")
+	var ksplit = str(args.get("knowledge_split", "")).strip_edges()
+	if ksplit != "":
+		var parts = ksplit.split(",", false)
+		if parts.size() == 3:
+			set_knowledge_split(float(parts[0]), float(parts[1]), float(parts[2]))
 	random_agents = flag_enabled("random_agents") and not drill
 	spread_floors = not args.has("spread_floors") or flag_enabled("spread_floors")
 	reshuffle_episodes = max(int(args.get("reshuffle_episodes", "0")), 0)
@@ -279,10 +311,23 @@ func build_world(first: bool) -> String:
 			print("Curriculum %s, %d levels, multifloor %s" % [curriculum.describe(), curriculum.max_level, "on" if nav.multifloor else "off"])
 		else:
 			curriculum.rescale(longest)
+		fire_grid.setup(nav)
+		ensure_hazards()
+		hazards.setup(self)
+		loader.apply_stair_openings(stair_rows())
 		build_colliders()
+		rebuild_exit_signs()
 		build_decor()
 		return ""
 	return problem if problem != "" else "No usable building in %s" % str(building_pool)
+
+
+func ensure_hazards() -> void:
+	if hazards != null and is_instance_valid(hazards):
+		return
+	hazards = HazardsR4.new()
+	hazards.name = "HazardsR4"
+	add_child(hazards)
 
 
 func choose_floor() -> void:
@@ -470,6 +515,37 @@ func build_colliders() -> void:
 		body.add_child(ramp_wall(s, half, out))
 		body.add_child(ramp_wall(s, -out, -half))
 		collider_root.add_child(body)
+	build_blocked_exit_colliders()
+
+
+func build_blocked_exit_colliders() -> void:
+	clear_root(blocked_root)
+	blocked_root = null
+	if nav == null or nav.floors.is_empty():
+		return
+	var g = nav.floors[nav.ground]
+	if g.blocked_indices.is_empty():
+		return
+	blocked_root = Node3D.new()
+	blocked_root.name = "BlockedExits%d" % builds
+	add_child(blocked_root)
+	for b_idx in g.blocked_indices:
+		if b_idx < 0 or b_idx >= g.all_exits.size():
+			continue
+		var spot: Vector2 = g.all_exits[b_idx]
+		var poly := PackedVector2Array([
+			spot + Vector2(-0.55, -0.55),
+			spot + Vector2(0.55, -0.55),
+			spot + Vector2(0.55, 0.55),
+			spot + Vector2(-0.55, 0.55),
+		])
+		var body := StaticBody3D.new()
+		body.name = "BlockedExit%d" % (b_idx + 1)
+		body.collision_layer = wall_mask(nav.ground)
+		body.collision_mask = 0
+		body.set_meta("blocked_exit", b_idx)
+		body.add_child(prism_shape(poly, g.y + WALL_BOTTOM, g.y + WALL_TOP))
+		blocked_root.add_child(body)
 
 
 func ramp_wall(s, l0: float, l1: float) -> CollisionShape3D:
@@ -510,6 +586,7 @@ func build_decor() -> void:
 		if s.kind == "plan":
 			continue
 		add_virtual_stair(decor_floors[s.lo], s)
+		add_stair_opening_rim(decor_floors[s.hi], s)
 
 
 func unshaded(color: Color) -> StandardMaterial3D:
@@ -558,9 +635,80 @@ func add_exit_frame(parent: Node3D, spot: Vector2, y: float, normal: Vector2, co
 		box_mesh(parent, Vector3(0.1, EXIT_FRAME_HEIGHT, 0.1), Vector3(post.x, y + EXIT_FRAME_HEIGHT * 0.5, post.y), yaw, mat)
 	box_mesh(parent, Vector3(EXIT_FRAME_WIDTH + 0.1, 0.1, 0.1), Vector3(spot.x, y + EXIT_FRAME_HEIGHT, spot.y), yaw, mat)
 	box_mesh(parent, Vector3(EXIT_FRAME_WIDTH, 0.02, 0.6), Vector3(spot.x, y + 0.02, spot.y), yaw, unshaded(Color(color, 0.55)))
-	var plate = box_mesh(parent, Vector3(0.7, 0.25, 0.04), Vector3(spot.x, y + EXIT_FRAME_HEIGHT + 0.25, spot.y), yaw, unshaded(color))
-	plate.name = "ExitSign"
-	sign_label(parent, text, Vector3(spot.x, y + EXIT_FRAME_HEIGHT + 0.6, spot.y), color)
+	if text == "EXIT":
+		var plate := make_exit_sign()
+		plate.name = "ExitSign"
+		plate.position = Vector3(spot.x, y + EXIT_SIGN_MOUNT + 0.1, spot.y)
+		plate.rotation.y = yaw
+		parent.add_child(plate)
+	else:
+		var tag = box_mesh(parent, Vector3(0.7, 0.25, 0.04), Vector3(spot.x, y + EXIT_FRAME_HEIGHT + 0.25, spot.y), yaw, unshaded(color))
+		tag.name = "ExitSign"
+		sign_label(parent, text, Vector3(spot.x, y + EXIT_FRAME_HEIGHT + 0.6, spot.y), color)
+
+
+static func make_exit_sign() -> Node3D:
+	var root_n := Node3D.new()
+	root_n.name = "ExitSign"
+	var housing_mat := StandardMaterial3D.new()
+	housing_mat.albedo_color = Color(0.97, 0.97, 0.96)
+	housing_mat.roughness = 0.35
+	housing_mat.emission_enabled = true
+	housing_mat.emission = Color(1.0, 1.0, 1.0)
+	housing_mat.emission_energy_multiplier = 0.18
+	var housing := MeshInstance3D.new()
+	housing.name = "Housing"
+	var housing_box := BoxMesh.new()
+	housing_box.size = EXIT_SIGN_SIZE
+	housing.mesh = housing_box
+	housing.material_override = housing_mat
+	housing.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root_n.add_child(housing)
+	var face_mat := StandardMaterial3D.new()
+	face_mat.albedo_color = EXIT_SIGN_FACE_ALBEDO
+	face_mat.roughness = 0.5
+	face_mat.emission_enabled = true
+	face_mat.emission = EXIT_SIGN_FACE_GLOW
+	face_mat.emission_energy_multiplier = 0.9
+	var face := MeshInstance3D.new()
+	face.name = "Face"
+	var face_box := BoxMesh.new()
+	face_box.size = EXIT_SIGN_FACE_SIZE
+	face.mesh = face_box
+	face.material_override = face_mat
+	face.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root_n.add_child(face)
+	var font := FontVariation.new()
+	font.base_font = ThemeDB.fallback_font
+	font.variation_embolden = 0.9
+	for side in [1.0, -1.0]:
+		var lbl := Label3D.new()
+		lbl.name = "TextFront" if side > 0.0 else "TextBack"
+		lbl.text = "EXIT"
+		lbl.font = font
+		lbl.billboard = BaseMaterial3D.BILLBOARD_DISABLED
+		lbl.double_sided = false
+		lbl.shaded = false
+		lbl.modulate = Color.WHITE
+		lbl.outline_size = 0
+		lbl.font_size = 64
+		lbl.pixel_size = 0.0022
+		lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lbl.uppercase = true
+		lbl.position = Vector3(0.0, 0.0, EXIT_SIGN_TEXT_Z * side)
+		lbl.rotation.y = 0.0 if side > 0.0 else PI
+		lbl.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root_n.add_child(lbl)
+	var glow := OmniLight3D.new()
+	glow.name = "Glow"
+	glow.light_color = EXIT_SIGN_LIGHT
+	glow.light_energy = 0.45
+	glow.omni_range = 2.8
+	glow.shadow_enabled = false
+	glow.position = Vector3(0.0, -0.2, 0.0)
+	root_n.add_child(glow)
+	return root_n
 
 
 func add_blocked_marker(parent: Node3D, spot: Vector2, y: float) -> void:
@@ -594,6 +742,18 @@ func add_virtual_stair(parent: Node3D, s) -> void:
 		var at = mid + s.across * (s.width * 0.5 + 0.04) * side
 		var rail_node = box_mesh(parent, Vector3(s.slope, 0.05, 0.05), Vector3(at.x, (s.z0 + s.z1) * 0.5 + 0.95, at.y), yaw, rail)
 		rail_node.rotate_object_local(Vector3.BACK, tilt)
+
+
+func add_stair_opening_rim(parent: Node3D, s) -> void:
+	var rim := unshaded(Color(0.85, 0.65, 0.25))
+	var yaw := atan2(-s.u.y, s.u.x)
+	var half: float = s.width * 0.5 + 0.06
+	var mid: Vector2 = s.point(s.run * 0.5, 0.0)
+	for side in [-1.0, 1.0]:
+		var p: Vector2 = mid + s.across * half * side
+		box_mesh(parent, Vector3(s.run, 0.06, 0.06), Vector3(p.x, s.z1 + 0.03, p.y), yaw, rim)
+	var back: Vector2 = s.point(0.0, 0.0)
+	box_mesh(parent, Vector3(0.06, 0.06, s.width + 0.12), Vector3(back.x, s.z1 + 0.03, back.y), yaw, rim)
 
 
 func set_decor_floor(shown_floor: int) -> void:
@@ -739,7 +899,13 @@ func roll_active(controller) -> bool:
 func open_exits(floor_index: int) -> Array:
 	if nav == null or floor_index < 0 or floor_index >= nav.floors.size():
 		return []
+	if not nav.exits_available(floor_index):
+		return []
 	return nav.floors[floor_index].exits
+
+
+func exit_open(floor_index: int) -> bool:
+	return nav != null and nav.exits_available(floor_index)
 
 
 func spawn_floor_choices() -> Array:
@@ -876,6 +1042,16 @@ func reshuffle() -> void:
 
 func _physics_process(delta: float) -> void:
 	sim_time += delta
+	fire_grid.step(delta)
+	if hazards != null:
+		hazards.step(delta)
+	if not training and escape_time_limit > 0.0 and not escape_time_expired:
+		escape_timer += delta
+		if not drill and escape_timer >= escape_time_limit:
+			escape_time_expired = true
+			for c in controllers:
+				if not c.retired:
+					c.finish("timeout")
 	if reshuffle_pending and not drill:
 		reshuffle()
 	if drill and drill_live and not drill_complete:
@@ -891,6 +1067,13 @@ func _physics_process(delta: float) -> void:
 		if c.retired:
 			continue
 		if stagger and (frame + maxi(c.slot, 0)) % action_repeat != 0:
+			continue
+		if c.slot == player_slot:
+			c.set_player_action(player_move, player_sprint)
+			continue
+		var hz_move = hazards.override_move(c) if hazards != null else null
+		if hz_move != null:
+			c.set_action({"move": hz_move})
 			continue
 		var move
 		if driver == Driver.POLICY and policy:
@@ -979,6 +1162,8 @@ func restart_drill() -> void:
 
 
 func drill_limit_seconds() -> float:
+	if escape_time_limit > 0.0:
+		return escape_time_limit
 	var steps = episode_steps
 	for c in controllers:
 		steps = max(steps, c.max_steps)
@@ -1175,6 +1360,8 @@ func drill_snapshot() -> Dictionary:
 			"slow": finalize_group(speeds["slow"]),
 		},
 		"individual": individual,
+		"window_escapes": int(hazards.stats.get("window_escapes", 0)) if hazards != null else 0,
+		"hazards_r4": hazards.stats.duplicate() if hazards != null else {},
 	}
 
 
@@ -1280,6 +1467,12 @@ func start_sim_link() -> void:
 
 
 func reset_simulation() -> void:
+	escape_timer = 0.0
+	escape_time_expired = false
+	crush_incidents = 0
+	fire_grid.clear()
+	if hazards != null:
+		hazards.clear_all(true)
 	if drill:
 		restart_drill()
 		return
@@ -1297,7 +1490,10 @@ func clean_objects(list: Array) -> Array:
 		var rot = float(o.get("rot", 0.0))
 		if not size is Vector3 or not pos is Vector3 or not size.is_finite() or not pos.is_finite() or not is_finite(rot):
 			continue
-		clean.append({"id": str(o.get("id", clean.size())), "size": size.clamp(Vector3.ONE * 0.05, Vector3.ONE * 40.0), "pos": pos, "rot": rot})
+		var kind := str(o.get("kind", "box"))
+		var dir = o.get("dir", Vector2.ZERO)
+		var clean_dir: Vector2 = dir if dir is Vector2 and dir.is_finite() else Vector2.ZERO
+		clean.append({"id": str(o.get("id", clean.size())), "kind": kind, "size": size.clamp(Vector3.ONE * 0.05, Vector3.ONE * 40.0), "pos": pos, "rot": rot, "dir": clean_dir})
 	return clean
 
 
@@ -1306,10 +1502,52 @@ func apply_user_objects(list: Array) -> Dictionary:
 	if nav == null:
 		return {"count": user_objects.size(), "changed": [], "cells": {}, "msec": 0, "evicted": 0}
 	build_object_colliders()
+	build_object_decor()
+	rebuild_exit_signs()
 	var result = nav.set_objects(user_objects)
 	result["count"] = user_objects.size()
+	result["signs"] = exit_signs.size()
 	result["evicted"] = evict_agents()
 	return result
+
+
+func merge_user_object(list: Array, raw) -> Array:
+	var cleaned := clean_objects([raw])
+	if cleaned.is_empty():
+		return list
+	var o: Dictionary = cleaned[0]
+	var out := []
+	var replaced := false
+	for e in list:
+		if e is Dictionary and str(e.get("id", "")) == o.id:
+			out.append(o)
+			replaced = true
+		else:
+			out.append(e)
+	if not replaced:
+		out.append(o)
+	return out
+
+
+func update_user_object(raw) -> Dictionary:
+	return apply_user_objects(merge_user_object(user_objects, raw))
+
+
+func build_object_decor() -> void:
+	clear_root(object_decor_root)
+	object_decor_root = null
+	if headless:
+		return
+	object_decor_root = Node3D.new()
+	object_decor_root.name = "UserObjectDecor"
+	add_child(object_decor_root)
+	for o in user_objects:
+		if str(o.get("kind", "box")) != "exit_sign":
+			continue
+		var sign_node := make_exit_sign()
+		sign_node.position = o.pos
+		sign_node.rotation.y = float(o.rot)
+		object_decor_root.add_child(sign_node)
 
 
 func build_object_colliders() -> void:
@@ -1318,6 +1556,8 @@ func build_object_colliders() -> void:
 	object_root.name = "UserObjects"
 	add_child(object_root)
 	for o in user_objects:
+		if str(o.get("kind", "box")) == "exit_sign":
+			continue
 		var poly = NavGrid.object_polygon(o.pos, o.size, o.rot)
 		for fi in nav.object_floors(o.pos, o.size):
 			var f = nav.floors[fi]
@@ -1350,6 +1590,8 @@ func evict_agents() -> int:
 
 func inside_object(floor_index: int, p: Vector2, radius: float) -> bool:
 	for o in user_objects:
+		if str(o.get("kind", "box")) == "exit_sign":
+			continue
 		if not floor_index in nav.object_floors(o.pos, o.size):
 			continue
 		var local = (p - Vector2(o.pos.x, o.pos.z)).rotated(o.rot)
@@ -1360,14 +1602,41 @@ func inside_object(floor_index: int, p: Vector2, radius: float) -> bool:
 
 func sim_layout() -> Dictionary:
 	var floor_rows = []
+	var all_exits = []
+	var blocked_indices = []
+	var stairs_rows = []
+	var ground_idx = 0
 	if nav != null:
+		ground_idx = nav.ground
 		for f in nav.floors:
 			var exits = []
 			for e in f.exits:
 				exits.append(Vector3(e.x, f.y, e.y))
 			floor_rows.append({"index": f.index, "y": f.y, "exits": exits})
+		if not nav.floors.is_empty():
+			var g = nav.floors[nav.ground]
+			for e in g.all_exits:
+				all_exits.append(Vector3(e.x, g.y, e.y))
+			blocked_indices = g.blocked_indices.duplicate()
+		stairs_rows = stair_rows()
 	return {"building": building_path.get_file(), "floors": floor_rows, "multifloor": nav != null and nav.multifloor,
-		"agents": controllers.size(), "driver": driver_name(), "drill": drill, "policy": policy != null}
+		"agents": controllers.size(), "driver": driver_name(), "drill": drill, "policy": policy != null,
+		"ground": ground_idx, "all_exits": all_exits, "blocked_exits": blocked_indices, "stairs": stairs_rows,
+		"time_limit_s": escape_time_limit, "knowledge_weights": knowledge_weights.duplicate(), "hazards_r4": hazards != null,
+		"hazard_presets": ["earthquake", "rising_flood", "bomb_blast", "active_threat"]}
+
+
+func stair_rows() -> Array:
+	var rows := []
+	if nav == null:
+		return rows
+	for s in nav.stairs:
+		rows.append({
+			"kind": s.kind, "lo": s.lo, "hi": s.hi,
+			"start": s.point(0.0, 0.0), "u": s.u, "across": s.across,
+			"run": s.run, "width": s.width, "z0": s.z0, "z1": s.z1, "slope": s.slope,
+		})
+	return rows
 
 
 func agent_record(c) -> Array:
@@ -1428,11 +1697,48 @@ func sim_snapshot() -> Dictionary:
 			out += 1
 		elif not c.dormant:
 			active += 1
-	var stats = {"t": drill_time if drill else sim_time, "sim_time": sim_time, "agents": controllers.size(), "active": active,
+	var pinned_n := 0
+	for c in controllers:
+		if not c.retired and not c.dormant and c.agent.fallen and c.agent.pinned:
+			pinned_n += 1
+	var fcounts: Dictionary = fire_grid.counts()
+	var total_n := controllers.size()
+	var escaped_pct := round3(100.0 * float(evacuated) / float(total_n)) if total_n > 0 else 0.0
+	var blocked_list: Array = nav.floors[nav.ground].blocked_indices.duplicate() if nav != null and not nav.floors.is_empty() else []
+	var stats = {"t": drill_time if drill else sim_time, "sim_time": sim_time, "agents": total_n, "active": active,
 		"evacuated": evacuated, "out": out, "exits_total": exits_total, "per_floor": agents_per_floor(),
-		"objects": user_objects.size(), "object_sight": sighted, "drill": drill, "drill_complete": drill_complete,
-		"paused": get_tree().paused, "speed": Engine.time_scale, "driver": driver_name()}
+		"objects": user_objects.size(), "exit_signs": exit_signs.size(), "object_sight": sighted, "drill": drill, "drill_complete": drill_complete,
+		"paused": get_tree().paused, "speed": Engine.time_scale, "driver": driver_name(),
+		"blocked_exits": blocked_list, "time_limit_s": escape_time_limit, "time_remaining_s": round3(escape_time_remaining()),
+		"time_expired": escape_time_expired, "escaped_pct": escaped_pct, "knowledge_weights": knowledge_weights.duplicate(),
+		"crush_incidents": crush_incidents, "pinned_agents": pinned_n,
+		"fire_count": int(fcounts.get("fire", 0)), "smoke_count": int(fcounts.get("smoke", 0)),
+		"fire_cells": fire_grid.active_cells(64), "memory_loss": memory_loss_enabled, "player_slot": player_slot, "attention": attention_snapshot()}
+	if hazards != null:
+		stats["hazards_r4"] = hazards.snapshot()
+		stats["window_escapes"] = int(hazards.stats.get("window_escapes", 0))
 	return {"stats": stats, "agents": data}
+
+
+func set_attention_slot(slot_idx: int) -> void:
+	attention_slot = slot_idx
+
+
+func attention_snapshot() -> Dictionary:
+	var target_ctrl = null
+	if attention_slot >= 0 and attention_slot < controllers.size():
+		var c = controllers[attention_slot]
+		if not c.dormant and not c.retired:
+			target_ctrl = c
+	if target_ctrl == null:
+		for c in controllers:
+			if not c.dormant and not c.retired:
+				target_ctrl = c
+				break
+	if target_ctrl == null:
+		return {"slot": -1, "origin": [], "links": []}
+	var gp: Vector3 = target_ctrl.agent.global_position
+	return {"slot": target_ctrl.slot, "origin": [round3(gp.x), round3(gp.y + 0.9), round3(gp.z)], "links": target_ctrl.last_attention_links.duplicate()}
 
 
 func probe(floor_index: int, p: Vector2, to = null) -> Dictionary:
@@ -1455,3 +1761,395 @@ func probe(floor_index: int, p: Vector2, to = null) -> Dictionary:
 
 func use_guide(guide: bool) -> void:
 	driver = Driver.GUIDE if guide or policy == null else Driver.POLICY
+
+
+func set_knowledge_split(familiar: float, partial: float, unfamiliar: float) -> void:
+	var a := maxf(familiar, 0.0)
+	var b := maxf(partial, 0.0)
+	var c := maxf(unfamiliar, 0.0)
+	var total := a + b + c
+	if total <= 0.0:
+		knowledge_weights = [0.14, 0.85, 0.01]
+		return
+	knowledge_weights = [a / total, b / total, c / total]
+
+
+func set_time_limit(seconds: float) -> void:
+	escape_time_limit = maxf(seconds, 0.0)
+	escape_timer = 0.0
+	escape_time_expired = false
+
+
+func escape_time_remaining() -> float:
+	if escape_time_limit <= 0.0:
+		return -1.0
+	var elapsed := drill_time if drill else escape_timer
+	return maxf(escape_time_limit - elapsed, 0.0)
+
+
+func escape_time_urgency() -> float:
+	if escape_time_limit <= 0.0:
+		return 0.0
+	var rem := escape_time_remaining()
+	var frac := rem / maxf(escape_time_limit, 0.1)
+	if frac >= 0.5:
+		return 0.0
+	var linear := clampf((0.5 - frac) / 0.5, 0.0, 1.0)
+	if rem <= 10.0:
+		linear = maxf(linear, clampf(1.0 - rem / 10.0, 0.0, 1.0))
+	return linear
+
+
+func toggle_exit(exit_index: int) -> Dictionary:
+	if nav == null:
+		return {"ok": false, "blocked": []}
+	var res: Dictionary = nav.toggle_exit_blocked(exit_index)
+	if res.get("ok", false):
+		build_blocked_exit_colliders()
+		rebuild_exit_signs()
+		build_decor()
+		for c in controllers:
+			c.update_exit_targets()
+	return res
+
+
+func set_blocked_exits(indices: Array) -> Dictionary:
+	if nav == null:
+		return {"ok": false, "blocked": []}
+	var res: Dictionary = nav.apply_blocked_indices(indices)
+	if res.get("ok", false):
+		build_blocked_exit_colliders()
+		rebuild_exit_signs()
+		build_decor()
+		for c in controllers:
+			c.update_exit_targets()
+	return res
+
+
+func spawn_per_floor(counts: Dictionary, replace_existing := true) -> Dictionary:
+	if training or nav == null:
+		return {"ok": false, "spawned": 0}
+	if replace_existing:
+		for c in controllers.duplicate():
+			remove_agent(c)
+	var spawned := 0
+	var per_floor := {}
+	for key in counts:
+		var fi := int(key)
+		var want := maxi(int(counts[key]), 0)
+		if fi < 0 or fi >= nav.floors.size() or want <= 0:
+			continue
+		var placed := 0
+		for _k in want:
+			if controllers.size() >= MAX_AGENTS:
+				break
+			var spot := random_spawn_on(fi)
+			if spot.is_empty():
+				break
+			var c = add_agent(fi, spot.position)
+			if c != null:
+				placed += 1
+				spawned += 1
+		per_floor[fi] = placed
+	escape_timer = 0.0
+	escape_time_expired = false
+	if drill:
+		drill_force_new = true
+		ensure_drill_live()
+	return {"ok": true, "spawned": spawned, "per_floor": per_floor}
+
+
+func rebuild_exit_signs() -> void:
+	exit_signs = []
+	if nav == null:
+		return
+	for o in user_objects:
+		if str(o.get("kind", "box")) != "exit_sign":
+			continue
+		var p2 := Vector2(o.pos.x, o.pos.z)
+		var best_f := 0
+		var best_dy := INF
+		for f in nav.floors:
+			var dy := absf((o.pos.y - 1.5) - f.y)
+			if dy < best_dy:
+				best_dy = dy
+				best_f = f.index
+		var d: Vector2 = o.get("dir", Vector2.ZERO)
+		if d.length_squared() < 0.01:
+			var wp: Vector2 = nav.route_waypoint(best_f, p2, null, 8)
+			var delta := wp - p2
+			d = delta.normalized() if delta.length() > 0.05 else Vector2(cos(-o.rot), sin(-o.rot))
+		else:
+			d = d.normalized()
+		exit_signs.append({"id": o.id, "floor": best_f, "pos": p2, "dir": d})
+
+
+func apply_scenario_preset(preset_name: String) -> Dictionary:
+	if nav == null:
+		return {"ok": false, "message": "No building loaded"}
+	var usable: Array = nav.usable_floors()
+	if usable.is_empty():
+		return {"ok": false, "message": "No usable floors"}
+	var counts := {}
+	if hazards != null:
+		hazards.clear_all(false)
+	match preset_name:
+		"office_fire":
+			set_blocked_exits([])
+			fire_grid.clear()
+			var f_ign: int = usable[0]
+			var ign_spot: Dictionary = random_spawn_on(f_ign)
+			if not ign_spot.is_empty():
+				fire_grid.ignite(f_ign, ign_spot.position, 1.4)
+			if usable.size() >= 2:
+				var f_top: int = usable[-1]
+				var top_spot: Dictionary = random_spawn_on(f_top)
+				if not top_spot.is_empty():
+					fire_grid.ignite(f_top, top_spot.position, 1.2)
+			set_time_limit(90.0)
+			for fi in usable:
+				counts[fi] = 4
+			spawn_per_floor(counts, true)
+			return {"ok": true, "message": "Preset: Office Fire (spreading fire & smoke, 90s)", "blocked": []}
+		"blocked_exit":
+			var g = nav.floors[nav.ground]
+			if g.all_exits.size() > 1:
+				set_blocked_exits([0])
+			else:
+				set_blocked_exits([])
+			set_time_limit(90.0)
+			for fi in usable:
+				counts[fi] = 4
+			spawn_per_floor(counts, true)
+			return {"ok": true, "message": "Preset: Blocked Exit (hidden blockage, 90s)", "blocked": nav.floors[nav.ground].blocked_indices.duplicate()}
+		"stair_crush":
+			set_blocked_exits([])
+			set_time_limit(90.0)
+			var top_f: int = usable[-1]
+			counts[top_f] = min(14, MAX_AGENTS)
+			if usable.size() >= 2:
+				counts[usable[usable.size() - 2]] = 8
+			spawn_per_floor(counts, true)
+			return {"ok": true, "message": "Preset: Stair Crush (upper-floor crowd, 90s)", "blocked": []}
+		"timed_evac":
+			set_blocked_exits([])
+			set_time_limit(60.0)
+			for fi in usable:
+				counts[fi] = 5
+			spawn_per_floor(counts, true)
+			return {"ok": true, "message": "Preset: Timed Evacuation (60s limit)", "blocked": []}
+		"furnished_signs":
+			set_blocked_exits([])
+			set_time_limit(90.0)
+			var objs := []
+			var oid := 1
+			for fi in usable:
+				var f = nav.floors[fi]
+				var sign_spot := random_spawn_on(fi)
+				if not sign_spot.is_empty():
+					var sp: Vector2 = sign_spot.position
+					objs.append({"id": "preset_sign_%d" % oid, "kind": "exit_sign", "size": EXIT_SIGN_SIZE, "pos": Vector3(sp.x, f.y + EXIT_SIGN_MOUNT, sp.y), "rot": 0.0, "dir": Vector2.ZERO})
+					oid += 1
+				for kind_spec in [["table", Vector3(1.4, 0.78, 0.8)], ["chair", Vector3(0.55, 0.85, 0.55)], ["lamp", Vector3(0.42, 1.75, 0.42)]]:
+					var fspot := random_spawn_on(fi)
+					if not fspot.is_empty():
+						var fp: Vector2 = fspot.position
+						var sz: Vector3 = kind_spec[1]
+						objs.append({"id": "preset_%s_%d" % [kind_spec[0], oid], "kind": kind_spec[0], "size": sz, "pos": Vector3(fp.x, f.y + sz.y * 0.5, fp.y), "rot": 0.0, "dir": Vector2.ZERO})
+						oid += 1
+				counts[fi] = 4
+			apply_user_objects(objs)
+			spawn_per_floor(counts, true)
+			return {"ok": true, "message": "Preset: Furnished + Exit Signs (%d objects)" % objs.size(), "blocked": []}
+		"earthquake", "rising_flood", "bomb_blast", "active_threat":
+			return apply_hazard_preset(preset_name, usable)
+	return {"ok": false, "message": "Unknown preset: %s" % preset_name}
+
+
+func apply_hazard_preset(preset_name: String, usable: Array) -> Dictionary:
+	ensure_hazards()
+	fire_grid.clear()
+	set_blocked_exits([])
+	set_time_limit(90.0)
+	var counts := {}
+	for fi in usable:
+		counts[fi] = 5
+	match preset_name:
+		"earthquake":
+			spawn_per_floor(counts, true)
+			var qr: Dictionary = hazards.trigger_earthquake(0.85, 14.0)
+			return {"ok": true, "message": "Preset: Earthquake (%s, falling rubble)" % str(qr.get("message", "")), "blocked": []}
+		"rising_flood":
+			for fi in usable:
+				counts[fi] = 6 if fi <= 1 else 4
+			spawn_per_floor(counts, true)
+			var top: float = hazards.lowest_floor_y() + 1.4
+			if nav.floors.size() >= 2:
+				top = maxf(float(nav.floors[1].y) - 0.15, hazards.lowest_floor_y() + HazardsR4.FLOOD_DEEP + 0.4)
+			var fr: Dictionary = hazards.start_flood(0.16, top - hazards.lowest_floor_y())
+			return {"ok": true, "message": "Preset: Rising Flood (%s)" % str(fr.get("message", "")), "blocked": []}
+		"bomb_blast":
+			spawn_per_floor(counts, true)
+			var g = nav.floors[nav.ground]
+			var spot := Vector2.INF
+			if not g.all_exits.is_empty():
+				spot = spot_inside_exit(g, g.all_exits[0], 2.5)
+			if not spot.is_finite():
+				var rs := random_spawn_on(nav.ground)
+				spot = rs.position if not rs.is_empty() else Vector2.ZERO
+			var br: Dictionary = hazards.trigger_bomb_blast(Vector3(spot.x, g.y, spot.y), 4.5, true)
+			return {"ok": true, "message": "Preset: Bomb Blast (%s)" % str(br.get("message", "")), "blocked": nav.floors[nav.ground].blocked_indices.duplicate()}
+		"active_threat":
+			spawn_per_floor(counts, true)
+			var tf: int = usable[0]
+			var ts := random_spawn_on(tf)
+			var tpos: Vector2 = ts.position if not ts.is_empty() else Vector2.ZERO
+			var tr: Dictionary = hazards.spawn_active_threat(Vector3(tpos.x, nav.floors[tf].y, tpos.y), tf)
+			return {"ok": true, "message": "Preset: Active Threat (%s)" % str(tr.get("message", "")), "blocked": []}
+	return {"ok": false, "message": "Unknown preset: %s" % preset_name}
+
+
+func spot_inside_exit(g, ex: Vector2, want: float) -> Vector2:
+	var best := Vector2.INF
+	var best_err := INF
+	var reach := int(ceil((want + 1.5) / NavGrid.CELL))
+	var middle: int = nav.cell_at(ex)
+	if middle < 0:
+		return best
+	var cx: int = middle % nav.width
+	var cy: int = middle / nav.width
+	for dy in range(-reach, reach + 1, 2):
+		for dx in range(-reach, reach + 1, 2):
+			var x := cx + dx
+			var y := cy + dy
+			if x < 0 or y < 0 or x >= nav.width or y >= nav.height:
+				continue
+			var idx: int = y * nav.width + x
+			if g.free[idx] == 0 or g.exit[idx] == 1 or not g.main_cell(idx):
+				continue
+			var d: float = g.nominal_distance[idx] if g.nominal_distance.size() == g.distance.size() else g.distance[idx]
+			if d == INF:
+				continue
+			var err := absf(d - want)
+			if err < best_err:
+				best_err = err
+				best = nav.center(idx)
+	return best
+
+
+func apply_hazard_obstacles(blocks: Array) -> Dictionary:
+	if nav == null:
+		return {"ok": false}
+	var result: Dictionary = nav.set_hazard_blocks(blocks)
+	result["evicted"] = evict_agents()
+	result["hazard_cells"] = nav.hazard_cell_count()
+	return result
+
+
+func trigger_earthquake(intensity := 0.8, duration := 12.0) -> Dictionary:
+	ensure_hazards()
+	return hazards.trigger_earthquake(intensity, duration)
+
+
+func start_flood(rise_rate := 0.12, max_height := 3.0) -> Dictionary:
+	ensure_hazards()
+	return hazards.start_flood(rise_rate, max_height)
+
+
+func stop_flood() -> Dictionary:
+	ensure_hazards()
+	return hazards.stop_flood()
+
+
+func toggle_flood(rise_rate := 0.12, max_height := 3.0) -> Dictionary:
+	ensure_hazards()
+	return hazards.toggle_flood(rise_rate, max_height)
+
+
+func trigger_bomb_blast(pos: Vector3, radius := 4.0, block_doors := true) -> Dictionary:
+	ensure_hazards()
+	return hazards.trigger_bomb_blast(pos, radius, block_doors)
+
+
+func spawn_active_threat(pos: Vector3, floor_idx := -1) -> Dictionary:
+	ensure_hazards()
+	return hazards.spawn_active_threat(pos, floor_idx)
+
+
+func clear_active_threat() -> Dictionary:
+	ensure_hazards()
+	return hazards.clear_active_threat()
+
+
+func clear_hazards_r4() -> Dictionary:
+	ensure_hazards()
+	hazards.clear_all(false)
+	return {"ok": true, "message": "Round 4 hazards cleared"}
+
+
+func hazard_point(payload: Dictionary) -> Vector3:
+	var fi := clampi(int(payload.get("floor", nav.ground)), 0, nav.floors.size() - 1)
+	var at = payload.get("at")
+	if at is Vector3 and at.is_finite():
+		return at
+	if at is Vector2 and at.is_finite():
+		return Vector3(at.x, nav.floors[fi].y, at.y)
+	var spot := random_spawn_on(fi)
+	var p: Vector2 = spot.position if not spot.is_empty() else Vector2.ZERO
+	return Vector3(p.x, nav.floors[fi].y, p.y)
+
+
+func hazard_command(kind: String, payload: Dictionary) -> Dictionary:
+	if nav == null:
+		return {"ok": false, "message": "No building loaded"}
+	ensure_hazards()
+	match kind:
+		"hazard_quake":
+			return hazards.trigger_earthquake(float(payload.get("intensity", 0.8)), float(payload.get("duration", 12.0)))
+		"hazard_flood":
+			var rate := float(payload.get("rate", 0.12))
+			var height := float(payload.get("max_height", 3.0))
+			match str(payload.get("action", "toggle")):
+				"start":
+					return hazards.start_flood(rate, height)
+				"stop":
+					return hazards.stop_flood()
+			return hazards.toggle_flood(rate, height)
+		"hazard_bomb":
+			return hazards.trigger_bomb_blast(hazard_point(payload), float(payload.get("radius", 4.0)), bool(payload.get("block_doors", true)))
+		"hazard_threat":
+			var action := str(payload.get("action", "toggle"))
+			if action == "clear" or (action == "toggle" and hazards.threat.active):
+				return hazards.clear_active_threat()
+			return hazards.spawn_active_threat(hazard_point(payload), int(payload.get("floor", -1)))
+		"hazard_clear":
+			return clear_hazards_r4()
+	return {"ok": false, "message": "Unknown hazard command %s" % kind}
+
+
+func ignite_fire(floor_index: int, pos := Vector2.INF) -> Dictionary:
+	if nav == null or floor_index < 0 or floor_index >= nav.floors.size():
+		return {"ok": false}
+	var target := pos
+	if not target.is_finite():
+		var spot := random_spawn_on(floor_index)
+		if spot.is_empty():
+			return {"ok": false}
+		target = spot.position
+	var ok: bool = fire_grid.ignite(floor_index, target, 1.3)
+	return {"ok": ok, "floor": floor_index, "pos": target}
+
+
+func clear_fire() -> void:
+	fire_grid.clear()
+
+
+func set_memory_loss(enabled: bool, strength := 0.35) -> void:
+	memory_loss_enabled = enabled
+	memory_loss_strength = clampf(strength, 0.0, 1.0)
+
+
+func set_player_control(slot: int, move: Vector2, sprint: bool) -> void:
+	player_slot = slot
+	player_move = move.limit_length(1.0) if move.is_finite() else Vector2.ZERO
+	player_sprint = sprint

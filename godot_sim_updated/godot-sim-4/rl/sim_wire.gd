@@ -4,6 +4,12 @@ const MAX_MESSAGE = 8 * 1024 * 1024
 const AGENT_STRIDE = 13
 const FRAME_SECONDS = 0.05
 const MSG_REMOVE_AGENT = "remove_agent"
+const MSG_HAZARD_QUAKE = "hazard_quake"
+const MSG_HAZARD_FLOOD = "hazard_flood"
+const MSG_HAZARD_BOMB = "hazard_bomb"
+const MSG_HAZARD_THREAT = "hazard_threat"
+const MSG_HAZARD_CLEAR = "hazard_clear"
+const HAZARD_MESSAGES = [MSG_HAZARD_QUAKE, MSG_HAZARD_FLOOD, MSG_HAZARD_BOMB, MSG_HAZARD_THREAT, MSG_HAZARD_CLEAR]
 
 const FLAG_SPRINTING = 1
 const FLAG_EXHAUSTED = 2
